@@ -90,9 +90,27 @@ void SumAlignProcessor::setGroupSetting (int g)
     if (hub != nullptr) hub->setGroup (hubId, g);
 }
 
+void SumAlignProcessor::setMemberGroup (int memberId, int g)
+{
+    if (memberId == hubId) { setGroupSetting (g); return; }
+    if (hub != nullptr) hub->setGroup (memberId, jlimit (-2, 7, g));
+}
+
+void SumAlignProcessor::setMemberSet (int memberId, int s)
+{
+    if (memberId == hubId) { setSetSetting (s); return; }
+    if (hub != nullptr) hub->setSet (memberId, jlimit (sa::AlignHub::kSetAuto, 7, s));
+}
+
+void SumAlignProcessor::setMemberRef (int memberId, bool on)
+{
+    if (memberId == hubId) { setRef (on); return; }
+    if (hub != nullptr) hub->setRef (memberId, on);   // the old REF instance's own flag follows in its timer
+}
+
 void SumAlignProcessor::setSetSetting (int s)
 {
-    s = jlimit (-1, 7, s);
+    s = jlimit (sa::AlignHub::kSetAuto, 7, s);
     apvts.state.setProperty ("set", s, nullptr);
     if (hub != nullptr) hub->setSet (hubId, s);
 }
@@ -260,8 +278,13 @@ void SumAlignProcessor::timerCallback()
     if (hub != nullptr)
     {
         const auto hs = hub->getStatus();
-        for (auto& m : hs.members)   // keep the saved REF flag in step with the session (one REF at a time)
-            if (m.id == hubId && m.ref != isRef()) apvts.state.setProperty ("ref", m.ref, nullptr);
+        for (auto& m : hs.members)   // keep the saved REF / group / set in step with the session: another
+            if (m.id == hubId)         // instance's window can change them (and there's one REF at a time)
+            {
+                if (m.ref != isRef())               apvts.state.setProperty ("ref", m.ref, nullptr);
+                if (m.group != groupSetting())      apvts.state.setProperty ("group", m.group, nullptr);
+                if (m.set != setSetting())          apvts.state.setProperty ("set", m.set, nullptr);
+            }
         if (hs.id != appliedHubId)
         {
             appliedHubId = hs.id;

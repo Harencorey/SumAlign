@@ -73,10 +73,21 @@ public:
     void update();
     void paint (juce::Graphics&) override;
     int rowsHeight() const { return 22 + (int) st.members.size() * 18; }
+
+    // Rows the GROUP / SET / REF controls act on. Click = that track, Cmd/Ctrl-click = add/remove,
+    // Shift-click = a range. Empty = this window's own track.
+    void mouseDown (const juce::MouseEvent&) override;
+    std::vector<int> targets() const;              // member ids (never empty)
+    void setSelection (std::vector<int> ids) { selected = std::move (ids); repaint(); if (onSelectionChanged) onSelectionChanged(); }
+    void clearSelection() { selected.clear(); anchorRow = -1; repaint(); if (onSelectionChanged) onSelectionChanged(); }
+    std::function<void()> onSelectionChanged;
+    const sa::AlignHub::Status& status() const { return st; }
 private:
     SumAlignProcessor& proc;
     sa::AlignHub::Status st;
     juce::String sig;
+    std::vector<int> selected;   // member ids
+    int anchorRow = -1;          // for Shift-click ranges
 };
 
 //==============================================================================
@@ -99,6 +110,7 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
     void refresh() { timerCallback(); }   // what the UI timer does (used by the snapshot tool)
+    SessionList& session() { return sessionList; }
 
 private:
     void timerCallback() override;
@@ -132,7 +144,9 @@ private:
     AlignStatusView alignStatus;
     juce::TextButton refButton { "REF" };
     juce::ComboBox groupBox;   // Auto / A..H / Off
-    juce::ComboBox setBox;     // No set / Set 1..8
+    juce::ComboBox setBox;     // Auto / No set / Set 1..8
+    juce::Label targetLabel;   // which tracks GROUP / SET / REF are editing
+    void updateTargetControls();
     SessionList sessionList;
     juce::Viewport sessionView;
     bool lastSession = false;

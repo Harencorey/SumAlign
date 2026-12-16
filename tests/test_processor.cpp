@@ -300,6 +300,18 @@ static void testSession()
     procs[1]->setStateInformation (mb.getData(), (int) mb.getSize());
     CHECK (procs[1]->setSetting() == 2, "set not restored (%d)", procs[1]->setSetting());
     std::printf ("  Off after ALIGN: re-solved without replaying, its shift undone; Set saved with the session\n");
+    // mic 0's window edits mic 2's GROUP / SET / REF; mic 2 saves them as its own
+    procs[0]->setMemberGroup (procs[2]->hubMemberId(), 4);
+    procs[0]->setMemberSet (procs[2]->hubMemberId(), 5);
+    procs[0]->setMemberRef (procs[2]->hubMemberId(), true);
+    for (auto& p : procs) p->checkAlign();
+    CHECK (procs[2]->groupSetting() == 4 && procs[2]->setSetting() == 5 && procs[2]->isRef() && ! procs[0]->isRef(),
+           "remote edit: group %d set %d ref %d", procs[2]->groupSetting(), procs[2]->setSetting(), (int) procs[2]->isRef());
+    MemoryBlock mb2; procs[2]->getStateInformation (mb2);
+    procs[2]->setGroupSetting (-1);
+    procs[2]->setStateInformation (mb2.getData(), (int) mb2.getSize());
+    CHECK (procs[2]->groupSetting() == 4, "remote group not saved (%d)", procs[2]->groupSetting());
+    std::printf ("  another instance's window set this track's group/set/REF; saved with it\n");
 }
 
 static void testEditor()

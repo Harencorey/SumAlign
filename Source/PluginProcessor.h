@@ -66,9 +66,16 @@ public:
     // session group: -1 = Auto (by sound + track name), -2 = Off (sits out: buses, effects), 0..7 = A..H
     int  groupSetting() const { return (int) apvts.state.getProperty ("group", -1); }
     void setGroupSetting (int g);
-    // session set: -1 = none, 0..7 = Set 1..8. A set's tracks line up with each other first, then move as one block.
-    int  setSetting() const { return (int) apvts.state.getProperty ("set", -1); }
+    // session set: -2 = Auto (from the track name: kick / snare / each tom), -1 = none, 0..7 = Set 1..8.
+    // A set's tracks line up with each other first, then move as one block.
+    int  setSetting() const { return (int) apvts.state.getProperty ("set", sa::AlignHub::kSetAuto); }
     void setSetSetting (int s);
+
+    // Any instance's GROUP / SET / REF, from this window's session list (memberId = a hub member id).
+    // The other instance copies the change into its own saved state, so it's kept with the session.
+    void setMemberGroup (int memberId, int g);
+    void setMemberSet (int memberId, int s);
+    void setMemberRef (int memberId, bool on);
     sa::AlignAnalyzer::Status alignStatus() const { return analyzer.getStatus(); }
     bool referenceConnected() const noexcept { return engine.refPresent.load(); }
 

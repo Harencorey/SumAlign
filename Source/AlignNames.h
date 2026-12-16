@@ -39,6 +39,7 @@ struct NameInfo
 {
     Family family = Family::unknown;
     bool bus = false;
+    bool trigger = false;   // a drum trigger / sample track ("Kick Trig", "Snare Sample"): nothing to line up
 };
 
 inline std::vector<std::string> nameWords (const std::string& name)
@@ -76,7 +77,7 @@ inline NameInfo classifyTrackName (const std::string& name)
         return false;
     };
 
-    bool drumStrong = false, drumWeak = false, bass = false, guitar = false, vocals = false, keys = false, bus = false;
+    bool drumStrong = false, drumWeak = false, bass = false, guitar = false, vocals = false, keys = false, bus = false, trig = false;
     for (auto& w : nameWords (name))
     {
         // a drum itself: beats every other family ("Bass Drum" is a kick)
@@ -98,6 +99,8 @@ inline NameInfo classifyTrackName (const std::string& name)
         else if (in (w, { "piano", "pno", "keys", "key", "organ", "b3", "leslie", "rhodes", "wurli", "wurlitzer", "synth", "clav", "mellotron" }))
             keys = true;
 
+        if (in (w, { "trig", "trigger", "trigs", "triggers", "sample", "samples", "smp", "replace", "replaced" }) || starts (w, { "trig" }))
+            trig = true;
         if (in (w, { "bus", "buss", "busses", "aux", "submix", "stem", "stems", "verb", "reverb", "rev", "return", "rtn", "fx",
                      "master", "print", "smash", "crush", "parallel", "nyc", "sum", "summing", "mix" }))
             bus = true;
@@ -105,6 +108,7 @@ inline NameInfo classifyTrackName (const std::string& name)
 
     NameInfo info;
     info.bus = bus;
+    info.trigger = trig;
     if (drumStrong)                      info.family = Family::drums;
     else if (bass)                       info.family = Family::bass;
     else if (guitar)                     info.family = Family::guitar;
@@ -113,6 +117,51 @@ inline NameInfo classifyTrackName (const std::string& name)
     else if (drumWeak)                   info.family = Family::drums;
     // "kick" etc. combined with "bass" only in "bass drum" style names, handled by drumStrong above
     return info;
+}
+
+// Which drum a close mic is on, from its name, for Auto sets: "kick", "snare", "rack1", "floor2", "tom3"...
+// Empty for anything else (overheads, rooms, hats, cymbals, other instruments, triggers): those don't form sets.
+// Mics on the same drum ("Kick In" + "Kick Port" + "Kick Sub", "Snare Top" + "Snare Bot", "Tom 1 Top" + "Tom 1 Bot")
+// share a key, so they line up with each other first and move as one block.
+inline std::string drumPieceKey (const std::string& name)
+{
+    const auto words = nameWords (name);
+    auto has = [&] (std::initializer_list<const char*> list)
+    {
+        for (auto& w : words) for (auto* s : list) if (w == s) return true;
+        return false;
+    };
+    auto starts = [&] (std::initializer_list<const char*> list)
+    {
+        for (auto& w : words) for (auto* s : list) { const std::string p (s); if (w.size() >= p.size() && w.compare (0, p.size(), p) == 0) return true; }
+        return false;
+    };
+    if (classifyTrackName (name).trigger || classifyTrackName (name).bus) return {};
+    if (has ({ "oh", "ohl", "ohr", "rm", "room", "rooms", "amb", "hh", "hat", "hats", "ride", "rd", "crash", "cym", "china", "splash" })
+        || starts ({ "overhead", "room", "hihat", "cymbal" }))
+        return {};
+    // a tom's number: the first single digit 1-9 (so a mic model like "421" or "57" isn't read as one)
+    std::string num;
+    for (auto& w : words) if (w.size() == 1 && w[0] >= '1' && w[0] <= '9') { num = w; break; }
+    // Kick (a "bass drum" is a kick; a "Kick" word anywhere wins over "bass")
+    if (has ({ "bd", "kik", "kck", "bassdrum" }) || starts ({ "kick" }) || (has ({ "bass" }) && has ({ "drum" })))
+        return "kick";    // numbers on a kick/snare are usually mic models ("Kick D112", "Snare SM57")
+    if (has ({ "sn", "snr", "sd" }) || starts ({ "snare" }))
+        return "snare";
+    if (has ({ "ft", "fl", "floor" }) || starts ({ "floortom" })) return "floor" + (num.empty() ? std::string ("1") : num);
+    if (has ({ "rt", "rack" }) || starts ({ "racktom" }))           return "rack" + (num.empty() ? std::string ("1") : num);
+    if (has ({ "tom", "toms" }) || starts ({ "tom" }))              return "tom" + (num.empty() ? std::string ("1") : num);
+    return {};
+}
+
+// "rack2" -> "Rack 2", "kick" -> "Kick"
+inline std::string drumPieceLabel (const std::string& key)
+{
+    if (key.empty()) return {};
+    std::string word, num;
+    for (char c : key) (c >= '0' && c <= '9' ? num : word) += c;
+    word[0] = (char) (word[0] - 'a' + 'A');
+    return num.empty() ? word : word + " " + num;
 }
 
 // Auto tracks of two different known families are never linked.

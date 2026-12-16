@@ -32,11 +32,16 @@ Every past version stays downloadable at https://github.com/Harencorey/sumalign/
 6. **GROUP** (next to REF): **Auto** groups by the sound tracks share, helped by the track names; **A-H** puts the
    track in that group yourself (it's only aligned with tracks set to the same letter, and a weaker but agreeing
    measurement is accepted); **Off** sits out.
-7. **SET** (next to GROUP): give the mics on one source the same Set (snare top + bottom + LDC = Set 1, kick in +
-   port = Set 2). They're lined up with each other first, then moved together as one block to the rest of their group
+7. **SET** (next to GROUP): **Auto** (the default) reads the track names: one set per drum, so Kick In + Kick Port +
+   Kick Sub, Snare Top + Snare Bot + Snare LDC, and each tom by its number (Tom 1 Top + Tom 1 Bot, FT2...). Overheads,
+   rooms, hats and cymbals aren't in a set; trigger/sample tracks ("Kick Trig") sit out. Or give the mics on one
+   source the same Set yourself (snare top + bottom + LDC = Set 1, kick in + port = Set 2). They're lined up with each other first, then moved together as one block to the rest of their group
    (mark an overhead REF to line the kit up to the overheads). A Set lives inside a group, so a whole kit is usually one
    group (Auto or A) with a few Sets in it. Separate groups never line up with each other.
-8. Changing a GROUP, SET or REF after an ALIGN updates the result right away from the same measurements (no need to
+8. **Edit other tracks from any window:** click a track in the session list and GROUP / SET / REF act on it;
+   Cmd-click adds tracks (e.g. all three snare mics), Shift-click picks a range. Click your own track or empty space
+   to go back. The other instances save the change as their own. (Delay/Phase knobs stay this track's.)
+9. Changing a GROUP, SET or REF after an ALIGN updates the result right away from the same measurements (no need to
    play the song again). A track that ends up left alone or Off goes back to 0 / normal if the session had moved it.
 
 **Track names.** In Auto, names are read for the instrument: drums (kick, snare, snr, sn, tom, rt, ft, fl, hat, hh,

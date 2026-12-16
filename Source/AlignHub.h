@@ -34,10 +34,13 @@ public:
         std::string name;
         bool ref = false;
         int group = -1;           // the user's setting: -1 Auto, -2 Off, 0..7 = A..H
-        int set = -1;             // the user's setting: -1 none, 0..7 = Set 1..8
+        int set = kSetAuto;       // the user's setting: kSetAuto (by name), -1 none, 0..7 = Set 1..8
+        int setId = -1;           // the set it's actually in (-1 none; 0..7 manual; >= 100 from the name)
+        std::string setLabel;     // "Set 3", "Snare", "Rack 1"...; empty = none
         Family family = Family::unknown;   // from the name
         bool nameSaysBus = false; // the name looks like a bus/effect: an Auto instance sits out
-        bool off() const { return group == -2 || (group == -1 && nameSaysBus); }
+        bool nameSaysTrigger = false; // a trigger/sample track: an Auto instance sits out
+        bool off() const { return group == -2 || (group == -1 && (nameSaysBus || nameSaysTrigger)); }
         bool live = false;        // has sent audio during this ALIGN
         int hits = 0;
         TrackAlign result;        // valid when the hub's state is done (or as a preview while listening)
@@ -55,6 +58,7 @@ public:
         bool fromSettings = false;// the latest result was re-solved from the last ALIGN's measurements (group/set/REF changed)
     };
 
+    static constexpr int    kSetAuto      = -2;     // Set setting: from the track name (kick / snare / each tom)
     static constexpr double kMinSeconds   = 20.0;   // audio before it may finish on its own
     static constexpr double kMaxSeconds   = 180.0;
     static constexpr int    kStableEvals  = 3;      // unchanged results this many times in a row (~2 s apart)
@@ -93,7 +97,7 @@ public:
             m.id = nextId++;
             m.name = name;
             m.group = -1;
-            m.set = -1;
+            m.set = kSetAuto;
             m.local.clear(); m.hasData = false;
             m.used.store (true, std::memory_order_release);
             return m.id;
@@ -109,7 +113,15 @@ public:
         if (refId == id) refId = -1;
     }
 
-    void setName (int id, const std::string& name)  { std::lock_guard<std::mutex> lk (mtx); if (auto* m = find (id)) m->name = name; }
+    void setName (int id, const std::string& name)
+    {
+        std::lock_guard<std::mutex> lk (mtx);
+        if (auto* m = find (id)) if (m->name != name) { m->name = name; settingsChangedLocked(); }   // the name drives Auto group/set
+    }
+    // the user's settings of any member (for the session list, which can edit other instances)
+    int groupOf (int id) const { std::lock_guard<std::mutex> lk (mtx); for (auto& m : pool) if (m.used.load() && m.id == id) return m.group; return -1; }
+    int setOf (int id) const   { std::lock_guard<std::mutex> lk (mtx); for (auto& m : pool) if (m.used.load() && m.id == id) return m.set; return kSetAuto; }
+    bool isRef (int id) const  { std::lock_guard<std::mutex> lk (mtx); return refId == id && id != 0; }
     // -1 = Auto, -2 = Off, 0..7 = manual group A..H
     // Changing a group, set or the REF after an ALIGN re-solves the session from that ALIGN's measurements
     // (no need to play the song again): the list and every instance's Delay/Polarity follow within ~50 ms.
@@ -118,11 +130,11 @@ public:
         std::lock_guard<std::mutex> lk (mtx);
         if (auto* m = find (id)) { g = std::clamp (g, -2, 7); if (m->group != g) { m->group = g; settingsChangedLocked(); } }
     }
-    // -1 = none, 0..7 = Set 1..8
+    // kSetAuto = from the name, -1 = none, 0..7 = Set 1..8
     void setSet (int id, int s)
     {
         std::lock_guard<std::mutex> lk (mtx);
-        if (auto* m = find (id)) { s = std::clamp (s, -1, 7); if (m->set != s) { m->set = s; settingsChangedLocked(); } }
+        if (auto* m = find (id)) { s = std::clamp (s, kSetAuto, 7); if (m->set != s) { m->set = s; settingsChangedLocked(); } }
     }
     void setRef (int id, bool on)
     {
@@ -192,7 +204,10 @@ public:
             MemberView v;
             v.id = m->id; v.name = m->name; v.ref = refId == m->id; v.group = m->group; v.set = m->set;
             const auto ni = classifyTrackName (m->name);
-            v.family = ni.family; v.nameSaysBus = ni.bus;
+            v.family = ni.family; v.nameSaysBus = ni.bus; v.nameSaysTrigger = ni.trigger;
+            v.set = m->set;
+            v.setId = effectiveSet (*m);
+            v.setLabel = setLabelOf (*m);
             for (size_t k = 0; k < slots.size(); ++k)
                 if (slots[k] == m->id)
                 {
@@ -202,6 +217,14 @@ public:
                 }
             if (v.off() && v.result.group < 0) v.result.why = LeftAlone::off;
             s.members.push_back (v);
+        }
+        // an Auto set with only one track in the session isn't a set (one kick mic, one tom)
+        for (auto& v : s.members)
+        {
+            if (v.set != kSetAuto || v.setId < 0) continue;
+            int n = 0;
+            for (auto& o : s.members) n += (o.setId == v.setId && ! o.off()) ? 1 : 0;
+            if (n < 2 || v.off()) { v.setId = -1; v.setLabel.clear(); }
         }
         return s;
     }
@@ -268,6 +291,29 @@ private:
 
     Member* find (int id) { for (auto& m : pool) if (m.used.load() && m.id == id) return &m; return nullptr; }
 
+    // Auto sets: one id per drum named in the session ("kick", "snare", "rack1"...), stable while the hub lives
+    int autoSetId (const std::string& key) const
+    {
+        if (key.empty()) return -1;
+        auto it = autoIds.find (key);
+        if (it != autoIds.end()) return it->second;
+        const int id = 100 + (int) autoIds.size();
+        autoIds.emplace (key, id);
+        return id;
+    }
+    int effectiveSet (const Member& m) const
+    {
+        if (m.set >= 0) return m.set;
+        if (m.set == kSetAuto) return autoSetId (drumPieceKey (m.name));
+        return -1;
+    }
+    std::string setLabelOf (const Member& m) const
+    {
+        if (m.set >= 0) return "Set " + std::to_string (m.set + 1);
+        if (m.set == kSetAuto) return drumPieceLabel (drumPieceKey (m.name));
+        return {};
+    }
+
     void loop()
     {
         std::unique_lock<std::mutex> lk (mtx);
@@ -296,9 +342,9 @@ private:
                 if (m->id == slots[k])
                 {
                     const auto ni = classifyTrackName (m->name);
-                    hints.group[k] = (m->group == -1 && ni.bus) ? -2 : m->group;
+                    hints.group[k] = (m->group == -1 && (ni.bus || ni.trigger)) ? -2 : m->group;
                     hints.family[k] = ni.family;
-                    hints.set[k] = m->set;
+                    hints.set[k] = effectiveSet (*m);
                 }
         return hints;
     }
@@ -481,6 +527,7 @@ private:
     static constexpr int kMaxMembers = 64;
     std::array<Member, kMaxMembers> pool;
     int nextId = 1, refId = -1;
+    mutable std::map<std::string, int> autoIds;   // Auto set ids by drum (guarded by mtx)
 
     double sr = 48000.0;
     int maxLag = 1440;

@@ -311,12 +311,48 @@ void AlignStatusView::paint (Graphics& g)
 }
 
 //==============================================================================
+std::vector<int> SessionList::targets() const
+{
+    std::vector<int> t;
+    for (int id : selected)
+        for (auto& m : st.members) if (m.id == id) { t.push_back (id); break; }   // still in the session
+    if (t.empty()) t.push_back (proc.hubMemberId());
+    return t;
+}
+
+void SessionList::mouseDown (const MouseEvent& e)
+{
+    const int row = (e.y - 22) / 18;
+    if (e.y < 22 || row < 0 || row >= (int) st.members.size()) { clearSelection(); return; }
+    const int id = st.members[(size_t) row].id;
+    auto it = std::find (selected.begin(), selected.end(), id);
+    if (e.mods.isCommandDown() || e.mods.isCtrlDown())
+    {
+        if (selected.empty() && id != proc.hubMemberId()) selected.push_back (proc.hubMemberId());   // add to "this track"
+        if (it != selected.end()) selected.erase (it); else selected.push_back (id);
+        anchorRow = row;
+    }
+    else if (e.mods.isShiftDown() && anchorRow >= 0 && anchorRow < (int) st.members.size())
+    {
+        selected.clear();
+        for (int r = std::min (anchorRow, row); r <= std::max (anchorRow, row); ++r) selected.push_back (st.members[(size_t) r].id);
+    }
+    else
+    {
+        selected.clear();
+        if (id != proc.hubMemberId()) selected.push_back (id);   // clicking your own row goes back to "this track"
+        anchorRow = row;
+    }
+    repaint();
+    if (onSelectionChanged) onSelectionChanged();
+}
+
 void SessionList::update()
 {
     st = proc.hubStatus();
     String s2 = String ((int) st.state) + "|" + String (st.id) + "|" + String (proc.hubMemberId());
     for (auto& m : st.members)
-        s2 << "|" << m.id << m.name << (int) m.ref << m.group << m.set << m.result.group << m.result.letter << (int) m.result.why
+        s2 << "|" << m.id << m.name << (int) m.ref << m.group << m.set << m.setId << String (m.setLabel) << m.result.group << m.result.letter << (int) m.result.why
            << String (m.result.delaySamples, 2) << m.result.polarity << (int) m.live;
     if (s2 != sig) { sig = s2; setSize (getWidth(), rowsHeight()); repaint(); }
 }
@@ -327,7 +363,8 @@ String SessionList::leftAloneText (const sa::AlignHub::MemberView& m)
     const String dash (CharPointer_UTF8 (" \xe2\x80\x94 "));
     switch (m.result.why)
     {
-        case W::off:          return m.group == -2 ? "off" + dash + "sits out" : "off" + dash + "name looks like a bus";
+        case W::off:          return m.group == -2 ? "off" + dash + "sits out"
+                                   : m.nameSaysTrigger ? "off" + dash + "name says trigger/sample" : "off" + dash + "name looks like a bus";
         case W::noAudio:      return "left alone" + dash + "no audio heard";
         case W::disagree:     return "left alone" + dash + "measurements disagree";
         case W::notWithGroup: return "left alone" + dash + "nothing shared with group " + String::charToString ((juce_wchar) ('A' + jmax (0, m.group)));
@@ -353,7 +390,11 @@ void SessionList::paint (Graphics& g)
     for (auto& m : st.members)
     {
         const bool me = m.id == proc.hubMemberId();
-        if (me) { g.setColour (colours::accent.withAlpha (0.12f)); g.fillRect (0, y - 1, w, 18); }
+        const auto tg = targets();
+        const bool target = std::find (tg.begin(), tg.end(), m.id) != tg.end();
+        if (target) { g.setColour (colours::accent.withAlpha (0.22f)); g.fillRect (0, y - 1, w, 18); }
+        else if (me) { g.setColour (colours::accent.withAlpha (0.08f)); g.fillRect (0, y - 1, w, 18); }
+        if (me) { g.setColour (colours::accent); g.fillRect (0, y - 1, 3, 18); }   // this window's own track
         g.setFont (FontOptions (12.0f, me ? Font::bold : Font::plain));
         g.setColour (me ? colours::text : colours::text.withAlpha (0.85f));
         String name = m.name.empty() ? "Track " + String (m.id) : String (m.name);
@@ -363,7 +404,8 @@ void SessionList::paint (Graphics& g)
         // what the name told it (dim), and the user's group / set settings
         String tag = sa::familyName (m.family);
         if (m.group >= 0) tag << (tag.isEmpty() ? "" : ", ") << "group " << String::charToString ((juce_wchar) ('A' + m.group));
-        if (m.set >= 0)   tag << (tag.isEmpty() ? "" : ", ") << "set " << String (m.set + 1);
+        if (! m.setLabel.empty())
+            tag << (tag.isEmpty() ? "" : ", ") << (m.set >= 0 ? String (m.setLabel).toLowerCase() : "set: " + String (m.setLabel));
         if (tag.isNotEmpty())
         {
             const int used = jmin (nameW - 40, GlyphArrangement::getStringWidthInt (g.getCurrentFont(), name) + 10);
@@ -379,6 +421,7 @@ void SessionList::paint (Graphics& g)
             g.setFont (FontOptions (12.0f, me ? Font::bold : Font::plain));
             String grp = String::charToString ((juce_wchar) ('A' + jmax (0, m.result.letter)));
             if (m.set >= 0) grp << " / " << String (m.set + 1);   // moved as one block with its set
+            else if (m.setId >= 0) grp << " / " << String (m.setLabel).substring (0, 1) + String (m.setLabel).retainCharacters ("0123456789");
             g.drawText (grp, cGroup, y, 60, 16, Justification::centredLeft);
             const String msText = std::abs (ms) < 0.0005 ? String ("0.000") : (ms > 0 ? "+" : "") + String (ms, 3);
             g.drawText (msText + " ms" + (m.result.anchor ? "  (anchor)" : ""), cDelay, y, 130, 16, Justification::centredLeft);
@@ -477,7 +520,12 @@ SumAlignEditor::SumAlignEditor (SumAlignProcessor& p)
     refButton.setClickingTogglesState (true);
     refButton.setTooltip ("Anchor the session to this track: it stays put and the others line up to it. "
                           "Without a REF, the earliest track in each group stays at 0 and the rest move earlier.");
-    refButton.onClick = [this] { proc.setRef (refButton.getToggleState()); };
+    refButton.onClick = [this]
+    {
+        const auto t = sessionList.targets();
+        if (t.size() == 1) proc.setMemberRef (t.front(), refButton.getToggleState());
+        updateTargetControls();
+    };
     addChildComponent (refButton);
     groupBox.addItem ("Auto", 1);
     for (int g = 0; g < 8; ++g) groupBox.addItem ("Group " + String::charToString ((juce_wchar) ('A' + g)), 2 + g);
@@ -489,19 +537,37 @@ SumAlignEditor::SumAlignEditor (SumAlignProcessor& p)
     groupBox.onChange = [this]
     {
         const int id = groupBox.getSelectedId();
-        proc.setGroupSetting (id == 1 ? -1 : id == 10 ? -2 : id - 2);
+        if (id == 0) return;   // "mixed": nothing chosen
+        for (int m : sessionList.targets()) proc.setMemberGroup (m, id == 1 ? -1 : id == 10 ? -2 : id - 2);
     };
+    groupBox.setTextWhenNothingSelected (CharPointer_UTF8 ("mixed \xe2\x80\xa6"));
     addChildComponent (groupBox);
-    setBox.addItem ("No set", 1);
-    for (int s = 0; s < 8; ++s) setBox.addItem ("Set " + String (s + 1), 2 + s);
-    setBox.setTooltip ("Mics on the same source (snare top + bottom + LDC, kick in + port, two mics on a cab): give them the same Set.\n"
+    setBox.addItem ("Set: Auto", 1);
+    setBox.addItem ("No set", 2);
+    for (int s = 0; s < 8; ++s) setBox.addItem ("Set " + String (s + 1), 3 + s);
+    setBox.setTextWhenNothingSelected (CharPointer_UTF8 ("mixed \xe2\x80\xa6"));
+    setBox.setTooltip ("Auto (the default): sets come from the track names, one per drum: Kick (in/port/sub), Snare (top/bottom/LDC), "
+                       "each tom by its number (Tom 1, Rack 2, Floor 1...). Overheads, rooms, hats and cymbals aren't in a set.\n"
+                       "Mics on the same source (snare top + bottom + LDC, kick in + port, two mics on a cab): give them the same Set.\n"
                        "They're lined up with each other first, then moved together as one block to the rest of the group "
                        "(the REF, e.g. an overhead). Sets work inside a group: put the set's tracks in the same group too.\n"
                        "Changing a set (or group, or REF) after an ALIGN updates the result right away, no need to play again.");
-    setBox.onChange = [this] { proc.setSetSetting (setBox.getSelectedId() - 2); };
+    setBox.onChange = [this]
+    {
+        const int id = setBox.getSelectedId();
+        if (id == 0) return;
+        for (int m : sessionList.targets()) proc.setMemberSet (m, id == 1 ? sa::AlignHub::kSetAuto : id == 2 ? -1 : id - 3);
+    };
     addChildComponent (setBox);
+    targetLabel.setFont (FontOptions (11.0f));
+    targetLabel.setColour (Label::textColourId, colours::dim);
+    targetLabel.setJustificationType (Justification::centredLeft);
+    addChildComponent (targetLabel);
+    sessionList.onSelectionChanged = [this] { updateTargetControls(); };
     sessionList.setTooltip ("Every SumAlign track in this session. Tracks in the same group were lined up together; "
-                            "'left alone' tracks keep their settings (the reason is shown). The dim word after a name is the instrument read from it.");
+                            "'left alone' tracks keep their settings (the reason is shown). The dim words after a name are what was read from it.\n"
+                            "Click a track to set its GROUP / SET / REF from here; Cmd-click to add tracks, Shift-click for a range. "
+                            "Click your own track (or empty space) to go back to this track.");
     sessionView.setViewedComponent (&sessionList, false);
     sessionView.setScrollBarsShown (true, false);
     addChildComponent (sessionView);
@@ -533,6 +599,48 @@ void SumAlignEditor::makeKnob (Knob& k, const char* id, const String& name, cons
     addAndMakeVisible (k.label);
 }
 
+void SumAlignEditor::updateTargetControls()
+{
+    const auto t = sessionList.targets();
+    const auto& st = sessionList.status();
+    std::vector<const sa::AlignHub::MemberView*> ms;
+    for (int id : t) for (auto& m : st.members) if (m.id == id) ms.push_back (&m);
+    if (ms.empty()) return;
+    auto groupId = [] (int g) { return g == -1 ? 1 : g == -2 ? 10 : g + 2; };
+    auto setId   = [] (int s) { return s == sa::AlignHub::kSetAuto ? 1 : s == -1 ? 2 : s + 3; };
+    bool sameG = true, sameS = true, sameLabel = true;
+    for (auto* m : ms)
+    {
+        sameG = sameG && m->group == ms[0]->group;
+        sameS = sameS && m->set == ms[0]->set;
+        sameLabel = sameLabel && m->setLabel == ms[0]->setLabel;
+    }
+    // "Set: Auto" shows what the name gave, when that's the same for every target
+    String autoText = "Set: Auto";
+    if (sameS && ms[0]->set == sa::AlignHub::kSetAuto && sameLabel)
+        autoText = ms[0]->setLabel.empty() ? String ("Auto: no set") : "Auto: " + String (ms[0]->setLabel);
+    if (setBox.getItemText (0) != autoText) setBox.changeItemText (1, autoText);
+    groupBox.setSelectedId (sameG ? groupId (ms[0]->group) : 0, dontSendNotification);
+    setBox.setSelectedId (sameS ? setId (ms[0]->set) : 0, dontSendNotification);
+    if (setBox.getSelectedId() == 1) setBox.setText (autoText, dontSendNotification);
+    refButton.setEnabled (ms.size() == 1);
+    refButton.setToggleState (ms.size() == 1 && ms[0]->ref, dontSendNotification);
+
+    String label;
+    if (ms.size() == 1 && ms[0]->id == proc.hubMemberId()) label = "This track";
+    else
+    {
+        label << "Editing " << (int) ms.size() << (ms.size() == 1 ? " track: " : " tracks: ");
+        for (size_t i = 0; i < ms.size() && i < 3; ++i) label << (i ? ", " : "") << (ms[i]->name.empty() ? "Track " + String (ms[i]->id) : String (ms[i]->name));
+        if (ms.size() > 3) label << " +" << (int) ms.size() - 3;
+    }
+    if (targetLabel.getText() != label)
+    {
+        targetLabel.setText (label, dontSendNotification);
+        targetLabel.setColour (Label::textColourId, label == "This track" ? colours::dim : colours::accent);
+    }
+}
+
 void SumAlignEditor::timerCallback()
 {
     const auto s = proc.readSettings();
@@ -555,17 +663,13 @@ void SumAlignEditor::timerCallback()
     refButton.setVisible (session);
     groupBox.setVisible (session);
     setBox.setVisible (session);
+    targetLabel.setVisible (session);
     sessionView.setVisible (session);
     earlierPoint.setVisible (! session); laterPoint.setVisible (! session); pointLabel.setVisible (! session);
     if (session)
     {
         sessionList.update();
-        bool hubRef = false;
-        for (auto& m : proc.hubStatus().members) if (m.id == proc.hubMemberId()) hubRef = m.ref;
-        refButton.setToggleState (hubRef, dontSendNotification);
-        const int gs = proc.groupSetting();
-        groupBox.setSelectedId (gs == -1 ? 1 : gs == -2 ? 10 : gs + 2, dontSendNotification);
-        setBox.setSelectedId (proc.setSetting() + 2, dontSendNotification);
+        updateTargetControls();
     }
 
     const bool listening = session ? proc.hubStatus().state == sa::AlignHub::State::listening
@@ -658,9 +762,11 @@ void SumAlignEditor::resized()
         row.removeFromLeft (4);
         laterPoint.setBounds (row);
         pointLabel.setBounds (pts.withTop (row.getBottom() + 2).withHeight (16));
-        refButton.setBounds (pts.withSizeKeepingCentre (70, 30).withX (pts.getRight() - 70));
-        groupBox.setBounds (pts.withSizeKeepingCentre (104, 30).withX (pts.getX()));
-        setBox.setBounds (pts.withSizeKeepingCentre (100, 30).withX (pts.getX() + 110));
+        auto ctl = pts.withSizeKeepingCentre (pts.getWidth(), 30).translated (0, -8);
+        refButton.setBounds (ctl.withWidth (70).withX (pts.getRight() - 70));
+        groupBox.setBounds (ctl.withWidth (104).withX (pts.getX()));
+        setBox.setBounds (ctl.withWidth (110).withX (pts.getX() + 108));
+        targetLabel.setBounds (pts.withTop (ctl.getBottom() + 2).withHeight (16));
         top.removeFromRight (12);
         alignStatus.setBounds (top.withSizeKeepingCentre (top.getWidth(), 56));
         a.removeFromTop (6);

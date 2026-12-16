@@ -273,6 +273,37 @@ static void testNames()
     CHECK (! sa::familiesMayLink (F::drums, F::bass) && sa::familiesMayLink (F::bass, F::bass) && sa::familiesMayLink (F::unknown, F::guitar), "familiesMayLink");
 }
 
+static void testDrumPieces()
+{
+    std::printf ("Auto sets: which drum a mic is on, from its name\n");
+    const char* cases[][2] = {
+        { "Kick In", "kick" }, { "Kick Port", "kick" }, { "KICK SUB", "kick" }, { "Kick D112", "kick" }, { "BD", "kick" }, { "Bass Drum", "kick" },
+        { "Snare Top", "snare" }, { "Snare Bot", "snare" }, { "Snare Top LDC", "snare" }, { "SN SM57", "snare" }, { "SnareBottom", "snare" },
+        { "Tom 1", "tom1" }, { "Tom 1 Bot", "tom1" }, { "Tom 2 421", "tom2" }, { "Rack Tom", "rack1" }, { "RT2", "rack2" }, { "FT", "floor1" },
+        { "Floor Tom 2", "floor2" }, { "FT2 Bottom", "floor2" },
+        { "OH L", "" }, { "Room R", "" }, { "Hi Hat", "" }, { "HH", "" }, { "Ride", "" }, { "Kick trig", "" }, { "Snare Sample", "" },
+        { "Drum Bus", "" }, { "Bass DI", "" }, { "Gtr 57", "" }, { "Lead Vox", "" }, { "Audio 3", "" } };
+    int bad = 0;
+    for (auto& c : cases)
+        if (sa::drumPieceKey (c[0]) != c[1]) { ++bad; CHECK (false, "'%s' -> '%s' (want '%s')", c[0], sa::drumPieceKey (c[0]).c_str(), c[1]); }
+    CHECK (sa::classifyTrackName ("Kick trig").trigger && ! sa::classifyTrackName ("Kick In").trigger, "trigger flag");
+    CHECK (sa::drumPieceLabel ("rack2") == "Rack 2" && sa::drumPieceLabel ("kick") == "Kick", "labels");
+    std::printf ("  %d names, %d wrong\n", (int) (sizeof (cases) / sizeof (cases[0])), bad);
+
+    // in the hub: snare mics share an Auto set, a lone kick mic isn't a set, a trigger sits out, manual overrides
+    auto hub = sa::AlignHub::get();
+    const int a = hub->join ("Snare Top"), b = hub->join ("Snare Bot"), c = hub->join ("Kick In"), d = hub->join ("Kick Trig"), e = hub->join ("Snare Top LDC");
+    auto view = [&] (int id) { for (auto& m : hub->getStatus().members) if (m.id == id) return m; return sa::AlignHub::MemberView {}; };
+    CHECK (view (a).setId >= 100 && view (a).setId == view (b).setId && view (e).setId == view (a).setId && view (a).setLabel == "Snare", "snare auto set %d %d %d '%s'",
+           view (a).setId, view (b).setId, view (e).setId, view (a).setLabel.c_str());
+    CHECK (view (c).setId == -1 && view (d).off() && view (d).nameSaysTrigger, "lone kick %d, trigger off %d", view (c).setId, (int) view (d).off());
+    hub->setSet (e, 3);
+    CHECK (view (e).setId == 3 && view (e).setLabel == "Set 4" && view (a).setId == view (b).setId, "manual set over Auto");
+    hub->setSet (b, -1);
+    CHECK (view (b).setId == -1 && view (a).setId == -1, "No set; the snare top alone isn't a set any more (%d)", view (a).setId);
+    for (int id : { a, b, c, d, e }) hub->leave (id);
+}
+
 static void testHints()
 {
     std::printf ("Hints: families keep bleed out, manual groups, Off\n");
@@ -533,6 +564,7 @@ int main()
     testRef();
     testSolverRobust();
     testNames();
+    testDrumPieces();
     testHints();
     testHub();
     testHubHints();
