@@ -59,9 +59,12 @@ public:
     };
 
     static constexpr int    kSetAuto      = -2;     // Set setting: from the track name (kick / snare / each tom)
-    static constexpr double kMinSeconds   = 20.0;   // audio before it may finish on its own
+    static constexpr double kMinSeconds   = 10.0;   // audio before it may finish on its own
+    static constexpr double kWeakSeconds  = 25.0;   // after this, unsure tracks still changing don't hold up the finish
+    static constexpr double kEvalSeconds  = 1.0;    // solve after every this much new audio
     static constexpr double kMaxSeconds   = 180.0;
-    static constexpr int    kStableEvals  = 3;      // unchanged results this many times in a row (~2 s apart)
+    static constexpr int    kStableEvals  = 3;      // unchanged results this many times in a row (~1 s apart)
+    static constexpr double kStrongSure   = 0.8;    // a track this sure must have settled before it finishes
 
     // one hub per process
     static std::shared_ptr<AlignHub> get()
@@ -170,7 +173,7 @@ public:
         for (auto& m : pool)
             if (m.used.load()) { m.ring.clear(); m.local.clear(); m.localStart = 0; m.hasData = false; m.lastSeen = 0; slots.push_back (m.id); }
         est.prepare (sr, maxLag, (int) slots.size());
-        fed = -1; heard = 0; stable = 0; quiet = 0; lastResult.clear();
+        fed = -1; heard = 0; stable = 0; stableStrong = 0; quiet = 0; lastResult.clear();
         settingsDirty = false;
         status.fromSettings = false;
         status.state = State::listening;
@@ -476,7 +479,7 @@ private:
 
         // 3) every ~2 s of new audio (or when asked to stop): solve
         std::vector<TrackAlign> res;
-        const bool evaluate = stop || heard - lastEval >= (long long) (2.0 * sr) || (quiet == 30 && heard > lastEval);
+        const bool evaluate = stop || heard - lastEval >= (long long) (kEvalSeconds * sr) || (quiet == 30 && heard > lastEval);
         if (evaluate)
         {
             lastEval = heard;
@@ -493,20 +496,33 @@ private:
         status.playing = quiet < 30;   // audio within the last ~1.5 s
         if (evaluate)
         {
-            bool same = res.size() == lastResult.size();
-            for (size_t k = 0; same && k < res.size(); ++k)
-                same = res[k].group == lastResult[k].group && res[k].letter == lastResult[k].letter && res[k].polarity == lastResult[k].polarity
-                    && std::abs (res[k].delaySamples - lastResult[k].delaySamples) <= 0.5;
+            // settled: every track the same as last time; strong: every confident track the same
+            // (an unsure kick or floor tom that keeps changing shouldn't hold up the finish for long)
+            const bool sizes = res.size() == lastResult.size();
+            bool same = sizes, strongSame = sizes;
+            for (size_t k = 0; sizes && k < res.size(); ++k)
+            {
+                const auto& r = res[k]; const auto& o = lastResult[k];
+                const bool eq = r.group >= 0 ? (o.group >= 0 && r.letter == o.letter && r.polarity == o.polarity && std::abs (r.delaySamples - o.delaySamples) <= 1.0)
+                                             : o.group < 0;
+                same = same && eq;
+                auto strong = [] (const TrackAlign& t) { return t.group >= 0 && (t.anchor || t.sure >= kStrongSure); };
+                if (strong (r) || strong (o)) strongSame = strongSame && eq;
+            }
+            int nStrong = 0;
+            for (auto& r : res) if (r.group >= 0 && ! r.anchor && r.sure >= kStrongSure) ++nStrong;
             stable = same ? stable + 1 : 0;
+            stableStrong = (strongSame && nStrong > 0) ? stableStrong + 1 : 0;   // something must be confidently aligned
             lastResult = res;
             results = res;
             status.fromSettings = false;
             int g = -1; for (auto& r : res) g = std::max (g, r.group);
             status.groups = g + 1;
         }
-        status.progress = std::max (status.progress, std::min (0.99, 0.7 * status.heardSeconds / kMinSeconds + 0.1 * stable));
+        status.progress = std::max (status.progress, std::min (0.99, 0.6 * std::min (1.0, status.heardSeconds / kMinSeconds) + 0.13 * stableStrong));
         const bool enough = status.heardSeconds >= kMinSeconds && status.groups > 0;
-        const bool settled = enough && stable >= kStableEvals;
+        const bool settled = enough && ((stableStrong >= kStableEvals && (stable >= kStableEvals || status.heardSeconds >= kWeakSeconds))
+                                        || (stable >= kStableEvals && status.heardSeconds >= kWeakSeconds));
         const bool stoppedPlaying = quiet >= 40 && status.heardSeconds >= 0.5 * kMinSeconds && status.groups > 0;
         if (settled || stop || stoppedPlaying || status.heardSeconds >= kMaxSeconds)
         {
@@ -534,7 +550,7 @@ private:
     std::vector<int> slots;            // member id per estimator track, fixed for one ALIGN
     NetworkEstimator est;
     long long fed = -1, heard = 0, lastEval = 0;
-    int stable = 0, quiet = 0;
+    int stable = 0, stableStrong = 0, quiet = 0;
     std::vector<TrackAlign> results, lastResult;
     Status status;
 };

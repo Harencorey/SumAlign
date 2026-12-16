@@ -35,6 +35,11 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+#if defined(__APPLE__)
+ #include <Accelerate/Accelerate.h>
+ #include <type_traits>
+ #include <memory>
+#endif
 
 namespace sa
 {
@@ -60,27 +65,52 @@ public:
         tw.resize ((size_t) (n / 2));
         for (int i = 0; i < n / 2; ++i)
             tw[(size_t) i] = std::polar (1.0, -2.0 * 3.14159265358979323846 * i / n);
+       #if defined(__APPLE__)
+        // Accelerate's FFT on the Mac (several times faster); a setup can be used from several threads at once
+        setup.reset (vDSP_create_fftsetupD ((vDSP_Length) bits, kFFTRadix2), [] (FFTSetupD s) { if (s != nullptr) vDSP_destroy_fftsetupD (s); });
+       #endif
     }
 
     int length() const noexcept { return size; }
 
+    // in place, unscaled both ways: forward e^{-j}, inverse e^{+j}
     void run (std::vector<cplx>& a, bool inverse) const
     {
         const int n = size;
+       #if defined(__APPLE__)
+        if (setup != nullptr)
+        {
+            thread_local std::vector<double> re, im;
+            if ((int) re.size() < n) { re.resize ((size_t) n); im.resize ((size_t) n); }
+            DSPDoubleSplitComplex sp { re.data(), im.data() };
+            vDSP_ctozD (reinterpret_cast<const DSPDoubleComplex*> (a.data()), 2, &sp, 1, (vDSP_Length) n);
+            vDSP_fft_zipD (setup.get(), &sp, 1, (vDSP_Length) bits, inverse ? kFFTDirection_Inverse : kFFTDirection_Forward);
+            vDSP_ztocD (&sp, 1, reinterpret_cast<DSPDoubleComplex*> (a.data()), 2, (vDSP_Length) n);
+            return;
+        }
+       #endif
         for (int i = 0; i < n; ++i)
             if (i < rev[(size_t) i]) std::swap (a[(size_t) i], a[(size_t) rev[(size_t) i]]);
+        // butterflies with the complex multiply written out (std::complex's operator* goes through a slow
+        // NaN-checking library call unless the whole build uses fast-math)
+        const double sgn = inverse ? -1.0 : 1.0;
         for (int len = 2; len <= n; len <<= 1)
         {
             const int half = len >> 1, step = n / len;
-            for (int i = 0; i < n; i += len)
-                for (int j = 0; j < half; ++j)
+            for (int i0 = 0; i0 < n; i0 += len)
+            for (int j = 0; j < half; ++j)
+            {
+                const double wr = tw[(size_t) (j * step)].real(), wi = sgn * tw[(size_t) (j * step)].imag();
                 {
-                    cplx w = tw[(size_t) (j * step)];
-                    if (inverse) w = std::conj (w);
-                    const cplx u = a[(size_t) (i + j)], v = a[(size_t) (i + j + half)] * w;
-                    a[(size_t) (i + j)] = u + v;
-                    a[(size_t) (i + j + half)] = u - v;
+                    const int i = i0 + j;
+                    cplx& x = a[(size_t) i];
+                    cplx& y = a[(size_t) (i + half)];
+                    const double vr = y.real() * wr - y.imag() * wi, vi = y.real() * wi + y.imag() * wr;
+                    const double ur = x.real(), ui = x.imag();
+                    x = cplx (ur + vr, ui + vi);
+                    y = cplx (ur - vr, ui - vi);
                 }
+            }
         }
     }
 
@@ -88,6 +118,9 @@ private:
     int size = 0, bits = 0;
     std::vector<int> rev;
     std::vector<cplx> tw;
+   #if defined(__APPLE__)
+    std::shared_ptr<std::remove_pointer_t<FFTSetupD>> setup;
+   #endif
 };
 
 //------------------------------------------------------------------------------

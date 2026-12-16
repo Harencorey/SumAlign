@@ -20,7 +20,7 @@ Every past version stays downloadable at https://github.com/Harencorey/sumalign/
 1. Insert SumAlign **first** in the chain on every mic of the source (kick in/out, snare top/bottom, toms, overheads,
    rooms...). It lines tracks up by the DAW's timeline position, so a plug-in with latency before it would shift that track.
 2. Press **ALIGN** on any instance and play the song (the whole song is best). It shows how long it has listened and
-   how many groups it found; it finishes by itself once the answer stops changing (20 s minimum), when you stop
+   how many groups it found; it finishes by itself once the answer stops changing (10 s minimum; usually 10-25 s of a full-kit section), when you stop
    playback, or with FINISH.
 3. Every instance shows the session list: each track's group, Delay, Polarity and how sure it is. Tracks that don't
    share enough sound with the others are **left alone** (keep their settings).

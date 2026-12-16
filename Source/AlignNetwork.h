@@ -14,6 +14,8 @@
 //==============================================================================
 
 #include "AlignAnalysis.h"
+#include "AlignThreads.h"
+#include <memory>
 #include "AlignNames.h"
 #include <functional>
 #include <map>
@@ -81,9 +83,14 @@ public:
         pairs.resize ((size_t) (N * N));
         power.assign ((size_t) (N * N), {});
         spec.assign ((size_t) N, std::vector<cplx> ((size_t) nbins));
-        buf.assign ((size_t) nfft, cplx {});
-        work.assign ((size_t) nfft, cplx {});
-        workSub.assign ((size_t) nfftSub, cplx {});
+        if (pool == nullptr) pool = std::make_unique<WorkerPool>();
+        scratch.assign ((size_t) pool->threads(), Scratch {});
+        for (auto& sc : scratch)
+        {
+            sc.buf.assign ((size_t) nfft, cplx {});
+            sc.work.assign ((size_t) nfft, cplx {});
+            sc.workSub.assign ((size_t) nfftSub, cplx {});
+        }
         holdDecay  = std::exp (-1.0 / (0.002 * sr));
         levelDecay = std::exp (-1.0 / (3.0 * sr));
         refractory = (long long) (0.15 * sr);   // at most ~6 windows a second per track (keeps the CPU sane)
@@ -145,16 +152,20 @@ public:
     }
 
     // Every directed estimate: a = whose hits were used, b relative to a.
+    // The pairs are independent: they're spread over the worker threads (same results, same order).
     std::vector<PairEdge> directedEdges()
     {
+        std::vector<PairEdge> all ((size_t) (N * N));
+        std::vector<char> ok ((size_t) (N * N), 0);
+        pool->parallelFor (N * N, [&] (int idx, int w)
+        {
+            const int a = idx / N, b = idx % N;
+            if (a == b) return;
+            PairEdge e;
+            if (estimate (a, b, e, scratch[(size_t) w])) { e.a = a; e.b = b; all[(size_t) idx] = e; ok[(size_t) idx] = 1; }
+        });
         std::vector<PairEdge> out;
-        for (int a = 0; a < N; ++a)
-            for (int b = 0; b < N; ++b)
-            {
-                if (a == b) continue;
-                PairEdge e;
-                if (estimate (a, b, e)) { e.a = a; e.b = b; out.push_back (e); }
-            }
+        for (size_t i = 0; i < all.size(); ++i) if (ok[i]) out.push_back (all[i]);
         return out;
     }
 
@@ -166,8 +177,8 @@ public:
             for (int b = a + 1; b < N; ++b)
             {
                 PairEdge e1, e2;
-                const bool h1 = estimate (a, b, e1);   // a's hits, b relative to a
-                const bool h2 = estimate (b, a, e2);   // b's hits, a relative to b
+                const bool h1 = estimate (a, b, e1, scratch[0]);   // a's hits, b relative to a
+                const bool h2 = estimate (b, a, e2, scratch[0]);   // b's hits, a relative to b
                 if (! h1 && ! h2) continue;
                 PairEdge e;
                 e.a = a; e.b = b;
@@ -196,27 +207,49 @@ private:
         int hits = 0;
     };
     struct Pending { long long start = 0; int owner = 0; };
-
-    void spectrum (int track, long long s, std::vector<cplx>& out)
+    // per worker thread
+    struct Scratch
     {
-        const auto& hb = tracks[(size_t) track].hist;
+        std::vector<cplx> buf, work, workSub;
+        std::vector<cplx> weights, subW, subW2;
+        std::vector<double> coarse, sc, sc2;
+    };
+
+    // Spectra of two real tracks from one complex FFT (b < 0: just a): x = a + j b,
+    // A[k] = (Z[k] + conj Z[n-k]) / 2, B[k] = (Z[k] - conj Z[n-k]) / 2j.
+    void spectrum2 (int a, int b, long long s, std::vector<cplx>& buf)
+    {
+        const auto& ha = tracks[(size_t) a].hist;
+        const float* hbp = b >= 0 ? tracks[(size_t) b].hist.data() : nullptr;
         for (int i = 0; i < nfft; ++i)
-            buf[(size_t) i] = i < win ? cplx (hb[(size_t) ((s + i) & (hist - 1))] * hann[(size_t) i], 0.0) : cplx {};
+        {
+            if (i >= win) { buf[(size_t) i] = cplx {}; continue; }
+            const size_t h = (size_t) ((s + i) & (hist - 1));
+            buf[(size_t) i] = cplx (ha[h] * hann[(size_t) i], hbp != nullptr ? hbp[h] * hann[(size_t) i] : 0.0);
+        }
         fft.run (buf, false);
-        for (int k = kLo; k <= kHi; ++k) out[(size_t) (k - kLo)] = buf[(size_t) k];
+        auto& A = spec[(size_t) a];
+        if (b < 0) { for (int k = kLo; k <= kHi; ++k) A[(size_t) (k - kLo)] = buf[(size_t) k]; return; }
+        auto& B = spec[(size_t) b];
+        for (int k = kLo; k <= kHi; ++k)
+        {
+            const cplx z = buf[(size_t) k], zc = std::conj (buf[(size_t) (nfft - k)]);
+            A[(size_t) (k - kLo)] = 0.5 * (z + zc);
+            B[(size_t) (k - kLo)] = cplx (0.0, -0.5) * (z - zc);
+        }
     }
 
     void analyseWindow (long long s, int owner)
     {
         // which tracks have signal in this window
         std::vector<char> active ((size_t) N, 0);
-        for (int i = 0; i < N; ++i)
+        pool->parallelFor (N, [&] (int i, int)
         {
             const auto& hb = tracks[(size_t) i].hist;
             double e = 0.0;
             for (int k = 0; k < win; ++k) { const float v = hb[(size_t) ((s + k) & (hist - 1))]; e += (double) v * v; }
             active[(size_t) i] = e >= 1e-8 * win;
-        }
+        });
         if (! active[(size_t) owner]) return;
         int others = 0;
         for (int j = 0; j < N; ++j) if (j != owner && active[(size_t) j]) ++others;
@@ -225,16 +258,22 @@ private:
         auto& t = tracks[(size_t) owner];
         const int g = t.hits % kSubsets;
         ++t.hits;
-        spectrum (owner, s, spec[(size_t) owner]);
+        // every active track's spectrum, two per FFT, spread over the workers
+        std::vector<int> want;
+        for (int j = 0; j < N; ++j) if (active[(size_t) j]) want.push_back (j);
+        pool->parallelFor ((int) (want.size() + 1) / 2, [&] (int q, int w)
+        {
+            const int a = want[(size_t) (2 * q)], b = 2 * q + 1 < (int) want.size() ? want[(size_t) (2 * q + 1)] : -1;
+            spectrum2 (a, b, s, scratch[(size_t) w].buf);
+        });
         const auto& R = spec[(size_t) owner];
         auto& pRR = power[(size_t) (owner * N + owner)];
         if (pRR.empty()) pRR.assign ((size_t) nbins, 0.0);
         for (int k = 0; k < nbins; ++k) pRR[(size_t) k] += std::norm (R[(size_t) k]);
 
-        for (int j = 0; j < N; ++j)
+        pool->parallelFor (N, [&] (int j, int)   // each j owns its pair: one thread writes it
         {
-            if (j == owner || ! active[(size_t) j]) continue;
-            spectrum (j, s, spec[(size_t) j]);
+            if (j == owner || ! active[(size_t) j]) return;
             const auto& X = spec[(size_t) j];
             auto& p = pairs[(size_t) (owner * N + j)];
             if (p.total.empty())
@@ -255,12 +294,14 @@ private:
                     sg[(size_t) (kf / kSubDecim)] += std::complex<float> ((float) c.real(), (float) c.imag());
             }
             ++p.hits;
-        }
+        });
     }
 
     // directed estimate: owner i's hits, j relative to i
-    bool estimate (int i, int j, PairEdge& e)
+    bool estimate (int i, int j, PairEdge& e, Scratch& S)
     {
+        auto& weights = S.weights; auto& coarse = S.coarse; auto& sc = S.sc;
+        auto& work = S.work; auto& workSub = S.workSub;
         const auto& p = pairs[(size_t) (i * N + j)];
         if (p.hits < 2) return false;
         const auto& pRR = power[(size_t) (i * N + i)];
@@ -277,8 +318,8 @@ private:
         int bestI = 0; double best = -1.0;
         for (int t = -L; t <= L; ++t) if (std::abs (coarse[(size_t) (t + L)]) > best) { best = std::abs (coarse[(size_t) (t + L)]); bestI = t; }
         if (best <= 0.0) return false;
-        const double lag = refine ((double) bestI);
-        const double peak = corrAt (lag);
+        const double lag = refine ((double) bestI, weights);
+        const double peak = corrAt (lag, weights);
         e.lag = lag;
         e.polarity = peak >= 0.0 ? 1 : -1;
         e.hits = p.hits;
@@ -297,8 +338,11 @@ private:
         // the 6 groups (coarse spectra): same lag (+-2 samples) and polarity?
         const int Ls = std::min (L, nfftSub / 2 - 1);
         int agree = 0;
+        // two groups per inverse FFT: both correlations are real, so one goes in the real part, one in the imaginary
+        double enG[kSubsets] {};
         for (int g = 0; g < kSubsets; ++g)
         {
+            auto& subW = g % 2 == 0 ? S.subW : S.subW2;
             subW.assign ((size_t) (nfftSub / 2 + 1), cplx {});
             double en = 0.0;
             for (size_t q = 0; q < p.sub[(size_t) g].size(); ++q)
@@ -312,12 +356,18 @@ private:
                 subW[(size_t) kk] = cplx (c.real(), c.imag()) / m * aw[(size_t) k];
                 en += std::abs (subW[(size_t) kk]);
             }
-            if (en <= 0.0) continue;
-            correlate (subW, 0, nfftSub, fftSub, workSub, Ls, sc, true);
-            int bi = 0; double bv = -1.0;
-            for (int t = -Ls; t <= Ls; ++t) if (std::abs (sc[(size_t) (t + Ls)]) > bv) { bv = std::abs (sc[(size_t) (t + Ls)]); bi = t; }
-            const int pol = sc[(size_t) (bi + Ls)] >= 0.0 ? 1 : -1;
-            if (std::abs ((double) bi - lag) <= 2.0 && pol == e.polarity) ++agree;
+            enG[g] = en;
+            if (g % 2 == 0) continue;
+            correlate2 (S.subW, S.subW2, nfftSub, fftSub, workSub, Ls, sc, S.sc2);
+            for (int h = 0; h < 2; ++h)
+            {
+                if (enG[g - 1 + h] <= 0.0) continue;
+                const auto& c = h == 0 ? sc : S.sc2;
+                int bi = 0; double bv = -1.0;
+                for (int t = -Ls; t <= Ls; ++t) if (std::abs (c[(size_t) (t + Ls)]) > bv) { bv = std::abs (c[(size_t) (t + Ls)]); bi = t; }
+                const int pol = c[(size_t) (bi + Ls)] >= 0.0 ? 1 : -1;
+                if (std::abs ((double) bi - lag) <= 2.0 && pol == e.polarity) ++agree;
+            }
         }
         e.sure = p.hits >= 2 * kSubsets ? (double) agree / kSubsets : 0.0;
         return true;
@@ -341,30 +391,59 @@ private:
         for (int t = -L; t <= L; ++t) out[(size_t) (t + L)] = wk[(size_t) ((t + size) % size)].real();
     }
 
-    double corrAt (double tau) const
+    // Re sum 2 W_q e^{j w0 (q+kLo) tau}: the phasor is stepped by one rotation per bin instead of a
+    // cos/sin per bin (re-anchored every 256 bins so rounding can't build up)
+    // two full one-sided spectra at once: out1 = correlate (w1), out2 = correlate (w2)
+    static void correlate2 (const std::vector<cplx>& w1, const std::vector<cplx>& w2, int size, const Fft& f, std::vector<cplx>& wk,
+                            int L, std::vector<double>& out1, std::vector<double>& out2)
+    {
+        std::fill (wk.begin(), wk.end(), cplx {});
+        const int half = size / 2;
+        const cplx j (0.0, 1.0);
+        for (size_t q = 0; q < w1.size(); ++q)
+        {
+            const int k = (int) q;
+            if (k <= 0 || k >= half) continue;
+            wk[(size_t) k] += w1[q] + j * w2[q];
+            wk[(size_t) (size - k)] += std::conj (w1[q]) + j * std::conj (w2[q]);
+        }
+        f.run (wk, true);
+        out1.assign ((size_t) (2 * L + 1), 0.0);
+        out2.assign ((size_t) (2 * L + 1), 0.0);
+        for (int t = -L; t <= L; ++t)
+        {
+            const cplx v = wk[(size_t) ((t + size) % size)];
+            out1[(size_t) (t + L)] = v.real();
+            out2[(size_t) (t + L)] = v.imag();
+        }
+    }
+
+    double corrAt (double tau, const std::vector<cplx>& weights) const
     {
         double acc = 0.0;
         const double w0 = 2.0 * 3.14159265358979323846 / nfft;
+        const cplx step = std::polar (1.0, w0 * tau);
+        cplx z;
         for (int q = 0; q < nbins; ++q)
         {
+            if ((q & 255) == 0) z = std::polar (1.0, w0 * (q + kLo) * tau);
             const cplx& w = weights[(size_t) q];
-            if (w == cplx {}) continue;
-            const double ph = w0 * (q + kLo) * tau;
-            acc += 2.0 * (w.real() * std::cos (ph) - w.imag() * std::sin (ph));
+            acc += 2.0 * (w.real() * z.real() - w.imag() * z.imag());
+            z *= step;
         }
         return acc;
     }
 
-    double refine (double t0) const
+    double refine (double t0, const std::vector<cplx>& weights) const
     {
         const double g = 0.6180339887498949;
         double a = t0 - 0.6, b = t0 + 0.6;
         double c = b - g * (b - a), d = a + g * (b - a);
-        double fc = std::abs (corrAt (c)), fd = std::abs (corrAt (d));
+        double fc = std::abs (corrAt (c, weights)), fd = std::abs (corrAt (d, weights));
         for (int it = 0; it < 40; ++it)
         {
-            if (fc > fd) { b = d; d = c; fd = fc; c = b - g * (b - a); fc = std::abs (corrAt (c)); }
-            else         { a = c; c = d; fc = fd; d = a + g * (b - a); fd = std::abs (corrAt (d)); }
+            if (fc > fd) { b = d; d = c; fd = fc; c = b - g * (b - a); fc = std::abs (corrAt (c, weights)); }
+            else         { a = c; c = d; fc = fd; d = a + g * (b - a); fd = std::abs (corrAt (d, weights)); }
         }
         return 0.5 * (a + b);
     }
@@ -377,12 +456,13 @@ private:
     int nPending = 0;
     std::array<Pending, 256> pending {};
     Fft fft, fftSub;
-    std::vector<double> hann, aw, coarse, sc;
+    std::vector<double> hann, aw;
     std::vector<Track> tracks;
     std::vector<Pair> pairs;
     std::vector<std::vector<double>> power;   // [owner*N + j]: |X_j|^2 over owner's hits ([i*N+i] = owner's own)
     std::vector<std::vector<cplx>> spec;
-    std::vector<cplx> buf, work, workSub, weights, subW;
+    std::unique_ptr<WorkerPool> pool;
+    std::vector<Scratch> scratch;
 };
 
 //------------------------------------------------------------------------------
