@@ -16,6 +16,7 @@
 #include "AlignAnalysis.h"
 #include "AlignNames.h"
 #include <functional>
+#include <map>
 #include <numeric>
 
 namespace sa
@@ -409,11 +410,14 @@ private:
 // inside a manual group the bar is lower (sure >= 0.5, support >= 25 %): the user has said these belong
 // together, so a weaker but agreeing measurement is used instead of leaving the track alone.
 // Auto tracks link only with Auto tracks, never across two different known families.
+//   set[i]:    -1 = none, 0..7 = Set 1..8 (see solveSession: a set lines up inside first, then moves as one block)
 struct SessionHints
 {
     std::vector<int> group;
     std::vector<Family> family;
+    std::vector<int> set;
     int groupOf (int i) const     { return i >= 0 && i < (int) group.size() ? group[(size_t) i] : -1; }
+    int setOf (int i) const       { return i >= 0 && i < (int) set.size() ? set[(size_t) i] : -1; }
     Family familyOf (int i) const { return i >= 0 && i < (int) family.size() ? family[(size_t) i] : Family::unknown; }
     bool off (int i) const        { return groupOf (i) == -2; }
     bool manual (int i) const     { return groupOf (i) >= 0; }
@@ -433,8 +437,9 @@ inline double edgeWeight (const PairEdge& e)
 }
 
 // directed: e.a = whose hits were used, e.b relative to e.a (lag = t_b - t_a)
-inline std::vector<TrackAlign> solveSession (int N, const std::vector<PairEdge>& directed, int refTrack, double maxShiftSamples,
-                                             const SessionHints& hints = {})
+// The solver without sets (solveSession below adds them on top).
+inline std::vector<TrackAlign> solveFlat (int N, const std::vector<PairEdge>& directed, int refTrack, double maxShiftSamples,
+                                          const SessionHints& hints = {})
 {
     constexpr double minSure = 0.66, minSureManual = 0.5, tol = 3.0, minSupportAuto = 0.4, minSupportManual = 0.25;
     std::vector<TrackAlign> res ((size_t) N);
@@ -603,6 +608,161 @@ inline std::vector<TrackAlign> solveSession (int N, const std::vector<PairEdge>&
             r.anchor = v == anchor;
         }
         ++groupId;
+    }
+    return res;
+}
+
+//------------------------------------------------------------------------------
+// Sets (Dec 2026, Corey's model): "line each drum's own mics up with each other first, then line that drum
+// up as one block with the rest". Tracks with the same Set number (and the same group setting) are:
+//  1. lined up among themselves only (their own pairs, the lower manual-group bar), e.g. snare top/bottom/LDC;
+//  2. then treated as ONE track in the session: every member's pair with an outside track is moved by that
+//     member's offset inside the set, so all members vote together for where the block goes;
+//  3. each member ends at  block delay - its offset inside the set.
+// A member that disagrees with the rest of its set is taken out of the set and tries on its own.
+// Without a REF, the group is shifted afterwards so its earliest track sits at 0 (as without sets).
+inline std::vector<TrackAlign> solveSession (int N, const std::vector<PairEdge>& directed, int refTrack, double maxShiftSamples,
+                                             const SessionHints& hints = {})
+{
+    if (refTrack >= 0 && (refTrack >= N || hints.off (refTrack))) refTrack = -1;
+
+    // which tracks form a set: same set number + same group setting, not off, at least two of them
+    std::map<int, std::vector<int>> sets;
+    for (int v = 0; v < N; ++v)
+        if (hints.setOf (v) >= 0 && ! hints.off (v))
+            sets[hints.setOf (v) * 16 + (hints.groupOf (v) + 2)].push_back (v);
+    for (auto it = sets.begin(); it != sets.end();) it = it->second.size() < 2 ? sets.erase (it) : std::next (it);
+    if (sets.empty()) return solveFlat (N, directed, refTrack, maxShiftSamples, hints);
+
+    // 1) inside each set
+    std::vector<int> node ((size_t) N, -1);         // track -> node of the reduced session
+    std::vector<double> off ((size_t) N, 0.0);      // track's arrival relative to its node
+    std::vector<int> q ((size_t) N, 1);             // track's polarity relative to its node
+    std::vector<double> sureIn ((size_t) N, 1.0);   // how sure its place inside the set is
+    std::vector<int> nodeTrack;                     // node -> one track (its group/family/REF stand in for the node)
+    std::vector<char> nodeIsSet;
+    constexpr double big = 1.0e9;
+    for (auto& [key, members] : sets)
+    {
+        const int M = (int) members.size();
+        std::vector<int> local ((size_t) N, -1);
+        for (int k = 0; k < M; ++k) local[(size_t) members[(size_t) k]] = k;
+        std::vector<PairEdge> inner;
+        for (auto& e : directed)
+            if (e.a >= 0 && e.b >= 0 && e.a < N && e.b < N && local[(size_t) e.a] >= 0 && local[(size_t) e.b] >= 0)
+            {
+                PairEdge x = e; x.a = local[(size_t) e.a]; x.b = local[(size_t) e.b];
+                inner.push_back (x);
+            }
+        SessionHints h; h.group.assign ((size_t) M, 0);   // one closed manual group: the lower bar
+        const int innerRef = (refTrack >= 0 && local[(size_t) refTrack] >= 0) ? local[(size_t) refTrack] : -1;
+        const auto r = solveFlat (M, inner, innerRef, big, h);
+        std::vector<int> placed;
+        for (int k = 0; k < M; ++k) if (r[(size_t) k].group >= 0) placed.push_back (k);
+        if (placed.size() < 2) continue;   // the set didn't hold together: everyone tries on their own
+        const int nd = (int) nodeTrack.size();
+        nodeTrack.push_back (members[(size_t) placed.front()]);
+        nodeIsSet.push_back (1);
+        for (int k : placed)
+        {
+            const int v = members[(size_t) k];
+            node[(size_t) v] = nd;
+            off[(size_t) v] = -r[(size_t) k].delaySamples;   // arrival relative to the set's own anchor
+            q[(size_t) v] = r[(size_t) k].polarity;
+            sureIn[(size_t) v] = r[(size_t) k].sure;
+            if (v == refTrack) nodeTrack.back() = v;
+        }
+    }
+    for (int v = 0; v < N; ++v)
+        if (node[(size_t) v] < 0) { node[(size_t) v] = (int) nodeTrack.size(); nodeTrack.push_back (v); nodeIsSet.push_back (0); }
+
+    // 2) the session with each set as one track
+    const int K = (int) nodeTrack.size();
+    std::vector<PairEdge> outer;
+    for (auto& e : directed)
+    {
+        if (e.a < 0 || e.b < 0 || e.a >= N || e.b >= N) continue;
+        const int na = node[(size_t) e.a], nb = node[(size_t) e.b];
+        if (na == nb) continue;
+        PairEdge x = e;
+        x.a = na; x.b = nb;
+        x.lag = e.lag + off[(size_t) e.a] - off[(size_t) e.b];       // t_b - t_a = lag, t_x = T_node + off_x
+        x.polarity = e.polarity * q[(size_t) e.a] * q[(size_t) e.b];
+        outer.push_back (x);
+    }
+    SessionHints oh;
+    oh.group.resize ((size_t) K); oh.family.resize ((size_t) K);
+    for (int k = 0; k < K; ++k)
+    {
+        const int v = nodeTrack[(size_t) k];
+        oh.group[(size_t) k] = hints.groupOf (v);
+        oh.family[(size_t) k] = hints.familyOf (v);
+        if (nodeIsSet[(size_t) k])   // a set of mixed instruments links like an unknown name
+            for (int u = 0; u < N; ++u)
+                if (node[(size_t) u] == k && hints.familyOf (u) != hints.familyOf (v)) oh.family[(size_t) k] = Family::unknown;
+    }
+    const int outerRef = refTrack >= 0 ? node[(size_t) refTrack] : -1;
+    const auto R = solveFlat (K, outer, outerRef, big, oh);
+
+    // 3) back to tracks
+    std::vector<TrackAlign> res ((size_t) N);
+    for (int v = 0; v < N; ++v)
+    {
+        const auto& r = R[(size_t) node[(size_t) v]];
+        auto& o = res[(size_t) v];
+        o = r;
+        if (r.group < 0) continue;
+        o.delaySamples = r.delaySamples - off[(size_t) v];
+        o.polarity = r.polarity * q[(size_t) v];
+        o.sure = std::min (r.anchor ? 1.0 : r.sure, sureIn[(size_t) v]);
+        o.anchor = false;
+        o.clamped = false;
+    }
+    // a set that links to nothing else (e.g. the only thing in its group) is still lined up inside itself
+    int nGroups = 0; for (auto& r : res) nGroups = std::max (nGroups, r.group + 1);
+    unsigned usedLetters = 0;
+    for (auto& r : res) if (r.group >= 0) usedLetters |= 1u << r.letter;
+    for (int k = 0; k < K; ++k)
+    {
+        const auto& r = R[(size_t) k];
+        if (! nodeIsSet[(size_t) k] || r.group >= 0 || r.why == LeftAlone::off) continue;
+        const int g0 = hints.groupOf (nodeTrack[(size_t) k]);
+        int letter = g0 >= 0 ? g0 : 0;
+        if (g0 < 0) while (letter < 25 && (usedLetters & (1u << letter))) ++letter;
+        usedLetters |= 1u << letter;
+        for (int v = 0; v < N; ++v)
+        {
+            if (node[(size_t) v] != k) continue;
+            auto& o = res[(size_t) v];
+            o.group = nGroups; o.letter = letter; o.why = LeftAlone::no;
+            o.delaySamples = -off[(size_t) v]; o.polarity = q[(size_t) v]; o.sure = sureIn[(size_t) v];
+            o.anchor = false; o.clamped = false;
+        }
+        ++nGroups;
+    }
+
+    // anchor: the REF, or (shifted so) the earliest track of each group sits at 0 with normal polarity
+    for (int g = 0; g < nGroups; ++g)
+    {
+        int anchor = -1;
+        if (refTrack >= 0 && res[(size_t) refTrack].group == g) anchor = refTrack;
+        else
+            for (int v = 0; v < N; ++v)
+                if (res[(size_t) v].group == g && (anchor < 0 || res[(size_t) v].delaySamples > res[(size_t) anchor].delaySamples)) anchor = v;
+        if (anchor < 0) continue;
+        const double shift = res[(size_t) anchor].delaySamples;
+        const int flip = res[(size_t) anchor].polarity;
+        for (int v = 0; v < N; ++v)
+        {
+            auto& r = res[(size_t) v];
+            if (r.group != g) continue;
+            r.delaySamples -= shift;
+            r.polarity *= flip;
+            if (std::abs (r.delaySamples) > maxShiftSamples) { r.clamped = true; r.delaySamples = std::clamp (r.delaySamples, -maxShiftSamples, maxShiftSamples); }
+        }
+        res[(size_t) anchor].anchor = true;
+        res[(size_t) anchor].delaySamples = 0.0;
+        res[(size_t) anchor].sure = 1.0;
     }
     return res;
 }

@@ -90,6 +90,13 @@ void SumAlignProcessor::setGroupSetting (int g)
     if (hub != nullptr) hub->setGroup (hubId, g);
 }
 
+void SumAlignProcessor::setSetSetting (int s)
+{
+    s = jlimit (-1, 7, s);
+    apvts.state.setProperty ("set", s, nullptr);
+    if (hub != nullptr) hub->setSet (hubId, s);
+}
+
 void SumAlignProcessor::setRef (bool on)
 {
     apvts.state.setProperty ("ref", on, nullptr);
@@ -259,13 +266,25 @@ void SumAlignProcessor::timerCallback()
         {
             appliedHubId = hs.id;
             for (auto& m : hs.members)
-                if (m.id == hubId && m.result.group >= 0)
+            {
+                if (m.id != hubId) continue;
+                if (m.result.group >= 0)
                 {
                     const double ms = m.result.delaySamples * 1000.0 / rate.load();
                     applyPoint ({ ms, m.result.polarity < 0, 1.0 });
                     storePoints ({});   // pair-mode alternate points no longer apply
                     apvts.state.setProperty ("alignConfidence", m.result.sure, nullptr);
+                    apvts.state.setProperty ("hubAligned", true, nullptr);
                 }
+                else if ((bool) apvts.state.getProperty ("hubAligned", false) && m.result.why != sa::LeftAlone::noAudio)
+                {
+                    // left alone now (or Off), but its Delay/Polarity came from an earlier session result:
+                    // that result no longer stands, so go back to untouched rather than keep a stale shift
+                    applyPoint ({ 0.0, false, 1.0 });
+                    apvts.state.setProperty ("alignConfidence", 0.0, nullptr);
+                    apvts.state.setProperty ("hubAligned", false, nullptr);
+                }
+            }
         }
     }
 
@@ -286,6 +305,7 @@ void SumAlignProcessor::timerCallback()
     std::sort (pts.begin(), pts.end(), [] (const Point& a, const Point& b) { return a.delayMs < b.delayMs; });
     storePoints (pts);
     apvts.state.setProperty ("alignConfidence", st.result.confidence, nullptr);
+    apvts.state.setProperty ("hubAligned", false, nullptr);   // this Delay came from pair mode, not the session
 }
 
 void SumAlignProcessor::applyPoint (const Point& p)
@@ -364,7 +384,7 @@ void SumAlignProcessor::setStateInformation (const void* data, int sizeInBytes)
         if (xml->hasTagName (apvts.state.getType()))
         {
             apvts.replaceState (ValueTree::fromXml (*xml));
-            if (hub != nullptr) { hub->setRef (hubId, isRef()); hub->setGroup (hubId, groupSetting()); }
+            if (hub != nullptr) { hub->setRef (hubId, isRef()); hub->setGroup (hubId, groupSetting()); hub->setSet (hubId, setSetting()); }
         }
 }
 

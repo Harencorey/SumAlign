@@ -32,6 +32,12 @@ Every past version stays downloadable at https://github.com/Harencorey/sumalign/
 6. **GROUP** (next to REF): **Auto** groups by the sound tracks share, helped by the track names; **A-H** puts the
    track in that group yourself (it's only aligned with tracks set to the same letter, and a weaker but agreeing
    measurement is accepted); **Off** sits out.
+7. **SET** (next to GROUP): give the mics on one source the same Set (snare top + bottom + LDC = Set 1, kick in +
+   port = Set 2). They're lined up with each other first, then moved together as one block to the rest of their group
+   (mark an overhead REF to line the kit up to the overheads). A Set lives inside a group, so a whole kit is usually one
+   group (Auto or A) with a few Sets in it. Separate groups never line up with each other.
+8. Changing a GROUP, SET or REF after an ALIGN updates the result right away from the same measurements (no need to
+   play the song again). A track that ends up left alone or Off goes back to 0 / normal if the session had moved it.
 
 **Track names.** In Auto, names are read for the instrument: drums (kick, snare, snr, sn, tom, rt, ft, fl, hat, hh,
 ride, OH, room...), bass, guitar (gtr, guitar...), vocals (vox, bgv...), keys. Tracks named as two different

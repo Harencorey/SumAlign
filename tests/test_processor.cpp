@@ -280,6 +280,26 @@ static void testSession()
     }
     CHECK (procs[4]->apvts.getRawParameterValue (sa::pid::delay)->load() == 0.0f, "unrelated track was moved");
     std::printf ("  finished after %.1f s, %d group(s); the unrelated track was left alone\n", hs.heardSeconds, hs.groups);
+
+    // after the ALIGN: mic 3 set to Off re-solves without replaying; its session shift is undone, the rest stay
+    const int before = procs[0]->hubStatus().id;
+    procs[3]->setGroupSetting (-2);
+    for (int i = 0; i < 200 && procs[0]->hubStatus().id == before; ++i) Thread::sleep (10);
+    for (auto& p : procs) p->checkAlign();
+    CHECK (procs[0]->hubStatus().fromSettings, "Off didn't re-solve");
+    CHECK (procs[3]->apvts.getRawParameterValue (sa::pid::delay)->load() == 0.0f && procs[3]->apvts.getRawParameterValue (sa::pid::invert)->load() < 0.5f,
+           "mic 3 set to Off kept its session shift (%.4f ms)", procs[3]->apvts.getRawParameterValue (sa::pid::delay)->load());
+    {
+        const float want = (float) (-lag[2] * 1000.0 / sr);
+        CHECK (std::abs (procs[2]->apvts.getRawParameterValue (sa::pid::delay)->load() - want) * sr / 1000.0 < 0.3, "mic 2 moved by the re-solve");
+    }
+    // the Set setting is saved with the session
+    procs[1]->setSetSetting (2);
+    MemoryBlock mb; procs[1]->getStateInformation (mb);
+    procs[1]->setSetSetting (-1);
+    procs[1]->setStateInformation (mb.getData(), (int) mb.getSize());
+    CHECK (procs[1]->setSetting() == 2, "set not restored (%d)", procs[1]->setSetting());
+    std::printf ("  Off after ALIGN: re-solved without replaying, its shift undone; Set saved with the session\n");
 }
 
 static void testEditor()

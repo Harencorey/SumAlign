@@ -132,6 +132,7 @@ private:
     AlignStatusView alignStatus;
     juce::TextButton refButton { "REF" };
     juce::ComboBox groupBox;   // Auto / A..H / Off
+    juce::ComboBox setBox;     // No set / Set 1..8
     SessionList sessionList;
     juce::Viewport sessionView;
     bool lastSession = false;

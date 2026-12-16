@@ -16,7 +16,7 @@ struct Head : AudioPlayHead
     Optional<PositionInfo> getPosition() const override { PositionInfo p; p.setIsPlaying (true); p.setTimeInSamples (time); return p; }
 };
 
-// "session": 6 named instances of a kit, ALIGN on all, render the overheads' window
+// "session": named instances of a kit (snare top + bottom in Set 1), ALIGN on all, render the snare top's window
 static int sessionSnapshot (const File& out)
 {
     const double sr = 48000;
@@ -43,7 +43,9 @@ static int sessionSnapshot (const File& out)
         for (int i = 0; i < (int) (0.3 * sr); ++i) { const double t = i / sr; kick[(size_t) (at + i)] += (float) (0.7 * std::exp (-t / 0.12) * std::sin (2 * MathConstants<double>::pi * (55 + 80 * std::exp (-t / 0.01)) * t) + 0.3 * std::exp (-t / 0.003) * u (rng)); }
     for (int at = 4000 + (int) (0.25 * sr); at < n; at += (int) (sr * 0.5))
         for (int i = 0; i < (int) (0.3 * sr); ++i) { const double t = i / sr; snare[(size_t) (at + i)] += (float) (0.5 * std::exp (-t / 0.09) * std::sin (2 * MathConstants<double>::pi * 190 * t) + 0.5 * std::exp (-t / 0.03) * u (rng)); }
-    std::unique_ptr<AudioProcessorEditor> ed (ps[3]->createEditor());
+    ps[1]->setSetSetting (0);   // snare top + bottom: Set 1
+    ps[2]->setSetSetting (0);
+    std::unique_ptr<AudioProcessorEditor> ed (ps[1]->createEditor());
     ed->setVisible (true);
     auto* sed = dynamic_cast<SumAlignEditor*> (ed.get());
     ps[0]->alignPressed();

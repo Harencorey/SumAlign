@@ -66,6 +66,9 @@ public:
     // session group: -1 = Auto (by sound + track name), -2 = Off (sits out: buses, effects), 0..7 = A..H
     int  groupSetting() const { return (int) apvts.state.getProperty ("group", -1); }
     void setGroupSetting (int g);
+    // session set: -1 = none, 0..7 = Set 1..8. A set's tracks line up with each other first, then move as one block.
+    int  setSetting() const { return (int) apvts.state.getProperty ("set", -1); }
+    void setSetSetting (int s);
     sa::AlignAnalyzer::Status alignStatus() const { return analyzer.getStatus(); }
     bool referenceConnected() const noexcept { return engine.refPresent.load(); }
 

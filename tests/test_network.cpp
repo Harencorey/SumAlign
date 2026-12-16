@@ -411,6 +411,122 @@ static void testHubHints()
     hub->leave (busId);
 }
 
+static void testSets()
+{
+    std::printf ("Sets: a drum's own mics line up with each other first, then move as one block\n");
+    // arrivals (samples): 0 OH 0 | snare set: 1 top 150, 2 bottom 160 (inverted), 3 LDC 152 | kick set: 4 in 200, 5 port 230
+    //                     6 a second snare top in the snare set that shares nothing with it (only the OH)
+    const double t[7] = { 0, 150, 160, 152, 200, 230, 170 };
+    const int pol[7]  = { 1, 1, -1, 1, 1, 1, 1 };
+    auto edge = [&] (int a, int b, double sure, double err = 0.0)
+    { return sa::PairEdge { a, b, t[b] - t[a] + err, pol[a] * pol[b], sure, 80, 1.5 }; };
+    std::vector<sa::PairEdge> e {
+        edge (0, 1, 0.9), edge (0, 2, 0.6), edge (0, 3, 0.9, 1.0),   // the LDC's OH measurement is a sample off
+        edge (1, 2, 0.9), edge (1, 3, 0.9), edge (2, 3, 0.9),
+        edge (4, 5, 0.55),                                          // kick in <-> port: weak for Auto
+        edge (0, 5, 0.8), edge (0, 4, 0.4),                         // kick in barely in the OH
+        edge (0, 6, 0.9) };
+    const auto E = bothWays (e);
+
+    sa::SessionHints none;
+    auto r = sa::solveSession (7, E, 0, 1440, none);
+    CHECK (r[4].group == -1, "without sets the kick in is left alone (group %d)", r[4].group);
+
+    sa::SessionHints h;
+    h.set = { -1, 0, 0, 0, 1, 1, 0 };
+    r = sa::solveSession (7, E, 0, 1440, h);
+    for (int v = 0; v < 7; ++v)
+    {
+        const double want = -(t[v] - t[0]);
+        CHECK (r[(size_t) v].group == r[0].group && r[(size_t) v].group >= 0 && std::abs (r[(size_t) v].delaySamples - want) <= 1.0
+               && r[(size_t) v].polarity == pol[v], "REF OH, track %d: group %d delay %.2f (want %.2f) pol %d", v,
+               r[(size_t) v].group, r[(size_t) v].delaySamples, want, r[(size_t) v].polarity);
+    }
+    // inside the set the snare mics keep their exact spacing (the block moved, not each mic)
+    CHECK (std::abs ((r[1].delaySamples - r[3].delaySamples) - (t[3] - t[1])) < 1e-9 && std::abs ((r[1].delaySamples - r[2].delaySamples) - (t[2] - t[1])) < 1e-9,
+           "snare spacing kept: top-LDC %.3f, top-bottom %.3f", r[1].delaySamples - r[3].delaySamples, r[1].delaySamples - r[2].delaySamples);
+    CHECK (r[0].anchor && r[0].delaySamples == 0.0, "OH is the anchor");
+
+    // no REF: the earliest track (OH) is the anchor, same answer
+    auto r2 = sa::solveSession (7, E, -1, 1440, h);
+    CHECK (r2[0].anchor && std::abs (r2[4].delaySamples - r[4].delaySamples) < 1e-6 && std::abs (r2[2].delaySamples - r[2].delaySamples) < 1e-6,
+           "no REF: anchor %d, kick in %.2f, bottom %.2f", (int) r2[0].anchor, r2[4].delaySamples, r2[2].delaySamples);
+
+    // REF inside a set: that mic stays at 0, the others move around it
+    auto r3 = sa::solveSession (7, E, 1, 1440, h);
+    CHECK (r3[1].anchor && r3[1].delaySamples == 0.0 && std::abs (r3[0].delaySamples - 150.0) <= 1.0 && std::abs (r3[2].delaySamples + 10.0) < 1e-9 && r3[2].polarity == -1,
+           "REF snare top: top %.2f OH %.2f bottom %.2f pol %d", r3[1].delaySamples, r3[0].delaySamples, r3[2].delaySamples, r3[2].polarity);
+
+    // a set alone in a manual group with the OH; a set member set to Off sits out
+    sa::SessionHints m; m.group = { 1, 1, 1, 1, 1, 1, -2 }; m.set = h.set;
+    auto r4 = sa::solveSession (7, E, 0, 1440, m);
+    CHECK (r4[1].letter == 1 && r4[4].group == r4[0].group && r4[6].why == sa::LeftAlone::off, "group B with sets: letter %d, kick in group %d, off why %d",
+           r4[1].letter, r4[4].group, (int) r4[6].why);
+
+    // a set in a different group than the REF track doesn't link to it (closed groups still hold)
+    sa::SessionHints c; c.group = { 0, 1, 1, 1, 0, 0, 0 }; c.set = { -1, 0, 0, 0, 1, 1, -1 };
+    auto r5 = sa::solveSession (7, E, 0, 1440, c);
+    CHECK (r5[1].group >= 0 && r5[1].group != r5[0].group && r5[4].group == r5[0].group, "closed groups with sets: snare %d OH %d kick %d",
+           r5[1].group, r5[0].group, r5[4].group);
+    // ...and that snare set, alone in group B, is still lined up inside itself (earliest mic at 0)
+    CHECK (r5[1].letter == 1 && r5[1].anchor && std::abs (r5[2].delaySamples + 10.0) < 1e-9 && r5[2].polarity == -1 && std::abs (r5[3].delaySamples + 2.0) < 1e-9,
+           "lone set: letter %d, top anchor %d, bottom %.2f pol %d, LDC %.2f", r5[1].letter, (int) r5[1].anchor, r5[2].delaySamples, r5[2].polarity, r5[3].delaySamples);
+}
+
+static void testHubResolve()
+{
+    std::printf ("Hub: after ALIGN, changing a group / set / REF re-solves from the same measurements (no replay)\n");
+    const double sr = 48000.0;
+    auto kit = makeKit (sr, 25.0, 41);
+    auto hub = sa::AlignHub::get();
+    std::vector<int> ids;
+    for (auto& n : kit.names) ids.push_back (hub->join (n));
+    hub->start (sr, (int) std::lround (sa::kMaxShiftMs * 0.001 * sr));
+    long long timeline = 0;
+    for (size_t pos = 0; pos + 512 <= kit.tracks[0].size() && hub->isListening(); pos += 512, timeline += 512)
+    {
+        for (size_t m = 0; m < ids.size(); ++m) hub->push (ids[m], timeline, kit.tracks[m].data() + pos, 512, sr);
+        std::this_thread::sleep_for (std::chrono::microseconds (3500));
+    }
+    for (int i = 0; i < 400 && hub->isListening(); ++i) std::this_thread::sleep_for (std::chrono::milliseconds (10));
+    if (hub->isListening()) { hub->finishNow(); std::this_thread::sleep_for (std::chrono::milliseconds (500)); }
+    auto st = hub->getStatus();
+    CHECK (st.state == sa::AlignHub::State::done && ! st.fromSettings, "state %d", (int) st.state);
+    const int id0 = st.id;
+
+    auto waitFor = [&] (int id) { for (int i = 0; i < 200 && hub->getStatus().id == id; ++i) std::this_thread::sleep_for (std::chrono::milliseconds (10)); return hub->getStatus(); };
+    auto checkAll = [&] (const sa::AlignHub::Status& s, const char* what, int refM)
+    {
+        for (auto& mv : s.members)
+        {
+            size_t m = 0; while (ids[m] != mv.id) ++m;
+            if (m == 7) { CHECK (mv.result.group == -1, "%s: vocal grouped", what); continue; }
+            const double want = -(kit.delay[m] - kit.delay[(size_t) refM]);
+            CHECK (mv.result.group >= 0 && std::abs (mv.result.delaySamples - want) < 0.6 && mv.result.polarity == kit.pol[m] * kit.pol[(size_t) refM],
+                   "%s: %s %.2f want %.2f pol %d", what, kit.names[m].c_str(), mv.result.delaySamples, want, mv.result.polarity);
+        }
+    };
+    // put mics 1 and 2 in a set: same answer (the kit is exact), solved without replaying
+    hub->setSet (ids[1], 0);
+    hub->setSet (ids[2], 0);
+    st = waitFor (id0);
+    CHECK (st.id > id0 && st.fromSettings && st.state == sa::AlignHub::State::done, "re-solved: id %d -> %d, fromSettings %d", id0, st.id, (int) st.fromSettings);
+    for (int i = 0; i < 20; ++i) std::this_thread::sleep_for (std::chrono::milliseconds (10));   // both changes in
+    checkAll (hub->getStatus(), "set", 0);
+    // REF on mic 3: everything moves relative to it, still without replaying
+    const int id1 = hub->getStatus().id;
+    hub->setRef (ids[3], true);
+    st = waitFor (id1);
+    CHECK (st.id > id1, "REF re-solve");
+    checkAll (st, "REF", 3);
+    // the same setting again changes nothing (no re-solve)
+    const int id2 = hub->getStatus().id;
+    hub->setSet (ids[1], 0);
+    for (int i = 0; i < 20; ++i) std::this_thread::sleep_for (std::chrono::milliseconds (10));
+    CHECK (hub->getStatus().id == id2, "unchanged setting re-solved");
+    for (int id : ids) hub->leave (id);
+}
+
 int main()
 {
     testKit();
@@ -420,6 +536,8 @@ int main()
     testHints();
     testHub();
     testHubHints();
+    testSets();
+    testHubResolve();
     if (gFailures == 0) std::printf ("\nALL NETWORK TESTS PASSED\n");
     else                std::printf ("\n%d FAILURE(S)\n", gFailures);
     return gFailures == 0 ? 0 : 1;

@@ -34,6 +34,7 @@ public:
         std::string name;
         bool ref = false;
         int group = -1;           // the user's setting: -1 Auto, -2 Off, 0..7 = A..H
+        int set = -1;             // the user's setting: -1 none, 0..7 = Set 1..8
         Family family = Family::unknown;   // from the name
         bool nameSaysBus = false; // the name looks like a bus/effect: an Auto instance sits out
         bool off() const { return group == -2 || (group == -1 && nameSaysBus); }
@@ -50,7 +51,8 @@ public:
         bool playing = false;     // audio arrived recently
         int groups = 0;
         std::vector<MemberView> members;
-        int id = 0;               // increments with every finished ALIGN
+        int id = 0;               // increments with every finished ALIGN (and every re-solve after a settings change)
+        bool fromSettings = false;// the latest result was re-solved from the last ALIGN's measurements (group/set/REF changed)
     };
 
     static constexpr double kMinSeconds   = 20.0;   // audio before it may finish on its own
@@ -91,6 +93,7 @@ public:
             m.id = nextId++;
             m.name = name;
             m.group = -1;
+            m.set = -1;
             m.local.clear(); m.hasData = false;
             m.used.store (true, std::memory_order_release);
             return m.id;
@@ -108,8 +111,25 @@ public:
 
     void setName (int id, const std::string& name)  { std::lock_guard<std::mutex> lk (mtx); if (auto* m = find (id)) m->name = name; }
     // -1 = Auto, -2 = Off, 0..7 = manual group A..H
-    void setGroup (int id, int g)                   { std::lock_guard<std::mutex> lk (mtx); if (auto* m = find (id)) m->group = std::clamp (g, -2, 7); }
-    void setRef (int id, bool on)                   { std::lock_guard<std::mutex> lk (mtx); refId = on ? id : (refId == id ? -1 : refId); }
+    // Changing a group, set or the REF after an ALIGN re-solves the session from that ALIGN's measurements
+    // (no need to play the song again): the list and every instance's Delay/Polarity follow within ~50 ms.
+    void setGroup (int id, int g)
+    {
+        std::lock_guard<std::mutex> lk (mtx);
+        if (auto* m = find (id)) { g = std::clamp (g, -2, 7); if (m->group != g) { m->group = g; settingsChangedLocked(); } }
+    }
+    // -1 = none, 0..7 = Set 1..8
+    void setSet (int id, int s)
+    {
+        std::lock_guard<std::mutex> lk (mtx);
+        if (auto* m = find (id)) { s = std::clamp (s, -1, 7); if (m->set != s) { m->set = s; settingsChangedLocked(); } }
+    }
+    void setRef (int id, bool on)
+    {
+        std::lock_guard<std::mutex> lk (mtx);
+        const int r = on ? id : (refId == id ? -1 : refId);
+        if (r != refId) { refId = r; settingsChangedLocked(); }
+    }
     int  numMembers() const                         { std::lock_guard<std::mutex> lk (mtx); int c = 0; for (auto& m : pool) c += m.used.load() ? 1 : 0; return c; }
 
     //--- audio thread ------------------------------------------------------------------------
@@ -139,6 +159,8 @@ public:
             if (m.used.load()) { m.ring.clear(); m.local.clear(); m.localStart = 0; m.hasData = false; m.lastSeen = 0; slots.push_back (m.id); }
         est.prepare (sr, maxLag, (int) slots.size());
         fed = -1; heard = 0; stable = 0; quiet = 0; lastResult.clear();
+        settingsDirty = false;
+        status.fromSettings = false;
         status.state = State::listening;
         status.progress = 0.0;
         status.heardSeconds = 0.0;
@@ -168,7 +190,7 @@ public:
             if (! mm.used.load()) continue;
             const Member* m = &mm;
             MemberView v;
-            v.id = m->id; v.name = m->name; v.ref = refId == m->id; v.group = m->group;
+            v.id = m->id; v.name = m->name; v.ref = refId == m->id; v.group = m->group; v.set = m->set;
             const auto ni = classifyTrackName (m->name);
             v.family = ni.family; v.nameSaysBus = ni.bus;
             for (size_t k = 0; k < slots.size(); ++k)
@@ -236,6 +258,7 @@ private:
         int id = 0;
         std::string name;
         int group = -1;
+        int set = -1;
         TimedRing ring;
         std::vector<float> local;     // contiguous audio starting at localStart (timeline samples)
         long long localStart = 0;
@@ -256,17 +279,18 @@ private:
         }
     }
 
-    void passLocked (std::unique_lock<std::mutex>& lk)
+    void settingsChangedLocked()
     {
-        if (status.state != State::listening || busy) return;
-        busy = true;
-        const bool stop = stopReq; stopReq = false;
-        const int refSnap = refId;
-        std::vector<Member*> live;
-        for (auto& m : pool) if (m.used.load()) live.push_back (&m);
+        if (status.state == State::done && ! slots.empty()) { settingsDirty = true; cv.notify_all(); }
+    }
+
+    // what the members' settings and names say, per estimator slot (call with the lock held)
+    SessionHints hintsLocked (const std::vector<Member*>& live) const
+    {
         SessionHints hints;
         hints.group.assign (slots.size(), -2);        // a slot whose instance has gone: off
         hints.family.assign (slots.size(), Family::unknown);
+        hints.set.assign (slots.size(), -1);
         for (size_t k = 0; k < slots.size(); ++k)
             for (auto* m : live)
                 if (m->id == slots[k])
@@ -274,7 +298,60 @@ private:
                     const auto ni = classifyTrackName (m->name);
                     hints.group[k] = (m->group == -1 && ni.bus) ? -2 : m->group;
                     hints.family[k] = ni.family;
+                    hints.set[k] = m->set;
                 }
+        return hints;
+    }
+
+    // runs without the lock (the estimator is only touched by the hub thread)
+    std::vector<TrackAlign> solveUnlocked (const SessionHints& hints, int refSnap, const std::vector<char>& hasData)
+    {
+        const auto edges = est.directedEdges();
+        int ref = -1;
+        for (size_t k = 0; k < slots.size(); ++k) if (slots[k] == refSnap) ref = (int) k;
+        auto res = solveSession ((int) slots.size(), edges, ref, (double) maxLag, hints);
+        for (size_t k = 0; k < res.size(); ++k)
+            if (res[k].group < 0 && res[k].why != LeftAlone::off && ! hasData[k])
+                res[k].why = LeftAlone::noAudio;
+        return res;
+    }
+
+    // after an ALIGN finished, a group/set/REF changed: solve again from the same measurements
+    void resolveLocked (std::unique_lock<std::mutex>& lk)
+    {
+        busy = true;
+        settingsDirty = false;
+        std::vector<Member*> live;
+        for (auto& m : pool) if (m.used.load()) live.push_back (&m);
+        const auto hints = hintsLocked (live);
+        const int refSnap = refId;
+        std::vector<char> hasData (slots.size(), 0);
+        for (size_t k = 0; k < slots.size(); ++k)
+            for (auto* m : live) if (m->id == slots[k]) hasData[k] = m->hasData ? 1 : 0;
+        lk.unlock();
+        auto res = solveUnlocked (hints, refSnap, hasData);
+        lk.lock();
+        busy = false;
+        cv.notify_all();
+        if (status.state != State::done) return;
+        results = res;
+        int g = -1; for (auto& r : res) g = std::max (g, r.group);
+        status.groups = g + 1;
+        status.fromSettings = true;
+        ++status.id;
+    }
+
+    void passLocked (std::unique_lock<std::mutex>& lk)
+    {
+        if (busy) return;
+        if (status.state == State::done && settingsDirty) { resolveLocked (lk); return; }
+        if (status.state != State::listening) return;
+        busy = true;
+        const bool stop = stopReq; stopReq = false;
+        const int refSnap = refId;
+        std::vector<Member*> live;
+        for (auto& m : pool) if (m.used.load()) live.push_back (&m);
+        const SessionHints hints = hintsLocked (live);
         lk.unlock();
 
         // 1) drain each member's ring into its contiguous local buffer
@@ -357,13 +434,9 @@ private:
         if (evaluate)
         {
             lastEval = heard;
-            const auto edges = est.directedEdges();
-            int ref = -1;
-            for (size_t k = 0; k < slots.size(); ++k) if (slots[k] == refSnap) ref = (int) k;
-            res = solveSession ((int) slots.size(), edges, ref, (double) maxLag, hints);
-            for (size_t k = 0; k < res.size(); ++k)
-                if (res[k].group < 0 && res[k].why != LeftAlone::off && (bySlot[k] == nullptr || ! bySlot[k]->hasData))
-                    res[k].why = LeftAlone::noAudio;
+            std::vector<char> hasData (slots.size(), 0);
+            for (size_t k = 0; k < slots.size(); ++k) hasData[k] = (bySlot[k] != nullptr && bySlot[k]->hasData) ? 1 : 0;
+            res = solveUnlocked (hints, refSnap, hasData);
         }
 
         lk.lock();
@@ -381,6 +454,7 @@ private:
             stable = same ? stable + 1 : 0;
             lastResult = res;
             results = res;
+            status.fromSettings = false;
             int g = -1; for (auto& r : res) g = std::max (g, r.group);
             status.groups = g + 1;
         }
@@ -400,7 +474,7 @@ private:
     mutable std::mutex mtx;
     std::condition_variable cv;
     std::thread worker;
-    bool quit = false, busy = false, stopReq = false;
+    bool quit = false, busy = false, stopReq = false, settingsDirty = false;
     std::atomic<bool> listening { false };
     std::atomic<double> hubRate { 0.0 };
 

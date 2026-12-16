@@ -229,14 +229,15 @@ void AlignStatusView::update()
         }
         else if (hs.state == H::done)
         {
-            a = "Aligned the session: " + String (hs.groups) + (hs.groups == 1 ? " group." : " groups.");
+            a = (hs.fromSettings ? "Updated from the last ALIGN (a group, set or REF changed): " : "Aligned the session: ")
+              + String (hs.groups) + (hs.groups == 1 ? " group." : " groups.");
             if (me != nullptr && me->result.group >= 0)
             {
                 const double ms = me->result.delaySamples * 1000.0 / rate;
                 b = "This track: Delay " + String (ms, 3) + " ms" + (me->result.polarity < 0 ? ", inverted" : "")
                   + (me->result.anchor ? " (the anchor)" : "") + ", " + String (roundToInt (me->result.sure * 100.0)) + " % sure.";
             }
-            else if (me != nullptr) b = "This track: " + SessionList::leftAloneText (*me) + ". Its settings weren't changed.";
+            else if (me != nullptr) b = "This track: " + SessionList::leftAloneText (*me) + ". The session doesn't move it.";
         }
         else
         {
@@ -315,7 +316,7 @@ void SessionList::update()
     st = proc.hubStatus();
     String s2 = String ((int) st.state) + "|" + String (st.id) + "|" + String (proc.hubMemberId());
     for (auto& m : st.members)
-        s2 << "|" << m.id << m.name << (int) m.ref << m.group << m.result.group << m.result.letter << (int) m.result.why
+        s2 << "|" << m.id << m.name << (int) m.ref << m.group << m.set << m.result.group << m.result.letter << (int) m.result.why
            << String (m.result.delaySamples, 2) << m.result.polarity << (int) m.live;
     if (s2 != sig) { sig = s2; setSize (getWidth(), rowsHeight()); repaint(); }
 }
@@ -359,9 +360,10 @@ void SessionList::paint (Graphics& g)
         if (m.ref) name << "  [REF]";
         const int nameW = cGroup - cName - 8;
         g.drawText (name, cName, y, nameW, 16, Justification::centredLeft);
-        // what the name told it (dim), and a manual group setting
+        // what the name told it (dim), and the user's group / set settings
         String tag = sa::familyName (m.family);
-        if (m.group >= 0) tag << (tag.isEmpty() ? "" : ", ") << "set to " << String::charToString ((juce_wchar) ('A' + m.group));
+        if (m.group >= 0) tag << (tag.isEmpty() ? "" : ", ") << "group " << String::charToString ((juce_wchar) ('A' + m.group));
+        if (m.set >= 0)   tag << (tag.isEmpty() ? "" : ", ") << "set " << String (m.set + 1);
         if (tag.isNotEmpty())
         {
             const int used = jmin (nameW - 40, GlyphArrangement::getStringWidthInt (g.getCurrentFont(), name) + 10);
@@ -375,7 +377,9 @@ void SessionList::paint (Graphics& g)
             const double ms = m.result.delaySamples * 1000.0 / rate;
             g.setColour (colours::text);
             g.setFont (FontOptions (12.0f, me ? Font::bold : Font::plain));
-            g.drawText (String::charToString ((juce_wchar) ('A' + jmax (0, m.result.letter))), cGroup, y, 60, 16, Justification::centredLeft);
+            String grp = String::charToString ((juce_wchar) ('A' + jmax (0, m.result.letter)));
+            if (m.set >= 0) grp << " / " << String (m.set + 1);   // moved as one block with its set
+            g.drawText (grp, cGroup, y, 60, 16, Justification::centredLeft);
             const String msText = std::abs (ms) < 0.0005 ? String ("0.000") : (ms > 0 ? "+" : "") + String (ms, 3);
             g.drawText (msText + " ms" + (m.result.anchor ? "  (anchor)" : ""), cDelay, y, 130, 16, Justification::centredLeft);
             g.drawText (m.result.polarity < 0 ? "inverted" : "normal", cPol, y, 70, 16, Justification::centredLeft);
@@ -488,6 +492,14 @@ SumAlignEditor::SumAlignEditor (SumAlignProcessor& p)
         proc.setGroupSetting (id == 1 ? -1 : id == 10 ? -2 : id - 2);
     };
     addChildComponent (groupBox);
+    setBox.addItem ("No set", 1);
+    for (int s = 0; s < 8; ++s) setBox.addItem ("Set " + String (s + 1), 2 + s);
+    setBox.setTooltip ("Mics on the same source (snare top + bottom + LDC, kick in + port, two mics on a cab): give them the same Set.\n"
+                       "They're lined up with each other first, then moved together as one block to the rest of the group "
+                       "(the REF, e.g. an overhead). Sets work inside a group: put the set's tracks in the same group too.\n"
+                       "Changing a set (or group, or REF) after an ALIGN updates the result right away, no need to play again.");
+    setBox.onChange = [this] { proc.setSetSetting (setBox.getSelectedId() - 2); };
+    addChildComponent (setBox);
     sessionList.setTooltip ("Every SumAlign track in this session. Tracks in the same group were lined up together; "
                             "'left alone' tracks keep their settings (the reason is shown). The dim word after a name is the instrument read from it.");
     sessionView.setViewedComponent (&sessionList, false);
@@ -542,6 +554,7 @@ void SumAlignEditor::timerCallback()
     if (session != lastSession) { lastSession = session; resized(); repaint(); }
     refButton.setVisible (session);
     groupBox.setVisible (session);
+    setBox.setVisible (session);
     sessionView.setVisible (session);
     earlierPoint.setVisible (! session); laterPoint.setVisible (! session); pointLabel.setVisible (! session);
     if (session)
@@ -552,6 +565,7 @@ void SumAlignEditor::timerCallback()
         refButton.setToggleState (hubRef, dontSendNotification);
         const int gs = proc.groupSetting();
         groupBox.setSelectedId (gs == -1 ? 1 : gs == -2 ? 10 : gs + 2, dontSendNotification);
+        setBox.setSelectedId (proc.setSetting() + 2, dontSendNotification);
     }
 
     const bool listening = session ? proc.hubStatus().state == sa::AlignHub::State::listening
@@ -638,14 +652,15 @@ void SumAlignEditor::resized()
         auto top = a.removeFromTop (60);
         alignButton.setBounds (top.removeFromLeft (150).withSizeKeepingCentre (150, 46));
         top.removeFromLeft (16);
-        auto pts = top.removeFromRight (196);
+        auto pts = top.removeFromRight (proc.sessionMode() ? 290 : 196);
         auto row = pts.withSizeKeepingCentre (pts.getWidth(), 28).translated (0, -8);
         earlierPoint.setBounds (row.removeFromLeft (row.getWidth() / 2 - 2));
         row.removeFromLeft (4);
         laterPoint.setBounds (row);
         pointLabel.setBounds (pts.withTop (row.getBottom() + 2).withHeight (16));
-        refButton.setBounds (pts.withSizeKeepingCentre (80, 30).withX (pts.getRight() - 80));
-        groupBox.setBounds (pts.withSizeKeepingCentre (108, 30).withX (pts.getX()));
+        refButton.setBounds (pts.withSizeKeepingCentre (70, 30).withX (pts.getRight() - 70));
+        groupBox.setBounds (pts.withSizeKeepingCentre (104, 30).withX (pts.getX()));
+        setBox.setBounds (pts.withSizeKeepingCentre (100, 30).withX (pts.getX() + 110));
         top.removeFromRight (12);
         alignStatus.setBounds (top.withSizeKeepingCentre (top.getWidth(), 56));
         a.removeFromTop (6);
